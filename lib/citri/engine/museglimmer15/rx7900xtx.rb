@@ -135,6 +135,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     header = conversation ? +''.b : nil
     call_bytes = nil
     calls = 0
+    thinking = false
     text = proc { |field| Output.new(stops) { |s| yield field, s } }
     output = text.call(:content) unless conversation
     finish = lambda do
@@ -156,12 +157,15 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     reason = catch(:stop) do
       @cache.generate(ids, limit, sampling: prepared.sampling, seed: request.seed, reuse: request.reuse, key: request.cache_key,
                       timings: timings) do |id|
-        timings.record_token
+        # Phase for /monitor: tool bodies stream into call_bytes; a 'self'
+        # recipient is the model's reasoning; anything else is content.
+        timings.record_token(call_bytes ? 'tool_call' : thinking ? 'thinking' : 'writing')
         if conversation && id == @message_body && header
           recipient = header.force_encoding('UTF-8').scrub[/\bto=(\S+)/, 1] || 'user'
           header = nil
           if %w[self commentary user].include?(recipient) || conversation.tools.empty?
-            output = text.call(recipient == 'self' ? :reasoning_content : :content)
+            thinking = recipient == 'self'
+            output = text.call(thinking ? :reasoning_content : :content)
           else
             call_bytes = +''.b
           end
