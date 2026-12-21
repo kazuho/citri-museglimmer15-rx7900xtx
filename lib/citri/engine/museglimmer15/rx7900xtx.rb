@@ -90,6 +90,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     Vocab.close(@vocab) if @vocab
   end
 
+  def memory_cache = @cache
+
   def properties
     {model_path: File.basename(@model.path),
      modalities: {vision: !!@images, audio: false, video: false},
