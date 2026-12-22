@@ -13,6 +13,8 @@ Throughput in tokens/s with the frozen 65,024-token prompts (59,253 Muse Glimmer
 
 This repository is the `MuseGlimmer15/RX7900XTX` engine of Citri. The `citri` command, its OpenAI-compatible server and the chat UI come from the [citri core repository](https://github.com/kazuho/citri).
 
+The same engine also selects RDNA 4 shaders on discrete AMD GPUs identified as `RADV GFX1201`, tested on the Radeon AI PRO R9700. The benchmarks above are for the RX 7900 XTX.
+
 ## Install Using Gem
 
 Installing the gem builds the engine. It needs Ruby 3.2 or later with its development headers, Git, CMake, GNU Make, C and C++ compilers with OpenMP, Vulkan headers and loader, and `glslc` from shaderc 2025.2 or later.

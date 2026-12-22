@@ -168,9 +168,8 @@ fail:
     return rc;
 }
 
-/* Citri's matrix kernels are written for the RDNA3 fragment layout (RDNA4
- * lays fragments out differently, #5). Product names identify RDNA3 under any
- * driver; RADV also names the chip (NAVI3x, or GFX11xx for integrated GPUs). */
+/* Product names identify RDNA3 under any driver. Enable the other
+ * fragment layout only for the tested RADV GFX1201 family. */
 static int rdna3(const VkPhysicalDeviceProperties *props) {
     static const char *const names[] = {"RX 7", "PRO W7", "NAVI3", "GFX11"};
     if (props->vendorID != 0x1002) return 0;
@@ -179,7 +178,12 @@ static int rdna3(const VkPhysicalDeviceProperties *props) {
     return 0;
 }
 
-/* The GPU at index, or else the most preferred RDNA3 Radeon: an RX 7900 XTX
+static int gfx1201(const VkPhysicalDeviceProperties *props) {
+    return props->vendorID == 0x1002 && props->deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU &&
+           strstr(props->deviceName, "RADV GFX1201") != NULL;
+}
+
+/* The GPU at index, or else the most preferred supported Radeon: an RX 7900 XTX
  * (the target), then another discrete GPU, then an integrated one. */
 static VkResult select_gpu(VkInstance instance, int index, VkPhysicalDevice *gpu,
                            VkPhysicalDeviceProperties *props, char *error) {
@@ -195,10 +199,10 @@ static VkResult select_gpu(VkInstance instance, int index, VkPhysicalDevice *gpu
         if (index >= 0 && i != (uint32_t)index) continue;
         VkPhysicalDeviceProperties p;
         vkGetPhysicalDeviceProperties(devices[i], &p);
-        if (!rdna3(&p)) {
+        if (!rdna3(&p) && !gfx1201(&p)) {
             if (index >= 0)
                 snprintf(error, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128,
-                         "Vulkan GPU %u is %s. Citri requires an RDNA3 Radeon.", i, p.deviceName);
+                         "Vulkan GPU %u is %s. Citri requires RDNA3 or RADV GFX1201.", i, p.deviceName);
             continue;
         }
         int rank = strstr(p.deviceName, "7900 XTX") ? 0 : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 1 : 2;
@@ -215,7 +219,7 @@ static VkResult select_gpu(VkInstance instance, int index, VkPhysicalDevice *gpu
         if (index >= 0)
             snprintf(error, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128, "Vulkan GPU index %d was not found", index);
         else
-            strcpy(error, "No RDNA3 Radeon is visible to Vulkan");
+            strcpy(error, "No RDNA3 or RADV GFX1201 device is visible to Vulkan");
     }
     return VK_ERROR_INITIALIZATION_FAILED;
 }

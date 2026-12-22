@@ -12,7 +12,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     {
       '-m, --model SPEC' => "#{Models::DEFAULT} or unsloth:UD-QUANT (#{Models::UNSLOTH_QUANTS.join(', ')}), downloaded from the Hugging Face Hub, or a local GGUF (default #{Models::DEFAULT})",
       '--context-size N' => 'Context capacity in tokens (default 262144)',
-      '--gpu INDEX' => 'Vulkan GPU index (default: an RX 7900 XTX, else another RDNA3 Radeon)',
+      '--gpu INDEX' => 'Vulkan GPU index (default: an RX 7900 XTX, else RDNA3 or RADV GFX1201)',
       '--draft FILE' => 'Use this DFlash drafter GGUF (default: the preset\'s)',
       '--disable-draft' => 'Decode without a drafter',
       '--mmproj FILE' => 'Accept images, encoded with this vision projector GGUF (default: the preset\'s)',
