@@ -1,4 +1,5 @@
 #version 450
+#extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_KHR_shader_subgroup_shuffle : require
@@ -454,11 +455,14 @@ float quantized_value(uint i) {
 }
 // Ops 26 and 27 cover 256 values per workgroup.
 void quant_stats() {
-    for(uint k=0;k<4;k++) {
+    float x[4], weight[4];
+    [[unroll]] for(uint k=0;k<4;k++) x[k]=quantized_value(row*256+k*64+lane), weight[k]=1.0;
+    if(p.e!=0) [[unroll]] for(uint k=0;k<4;k++) weight[k]=readf(p.e+row*256+k*64+lane);
+    [[unroll]] for(uint k=0;k<4;k++) {
         uint i=row*256+k*64+lane;
-        float v=quantized_value(i);
+        float v=x[k];
         if(p.d!=0) put(p.d+i,v);
-        float y=p.e!=0 ? v*readf(p.e+i) : v;
+        float y=v*weight[k];
         float ss=subgroupClusteredAdd(v*v,32), peak=subgroupClusteredMax(abs(y),32);
         if(lane%32==0) { put(p.f+2*(i/32),ss); put(p.f+2*(i/32)+1,peak); }
     }
@@ -481,13 +485,19 @@ void quant_scale() {
     float inverse=p.d!=0 ? inversesqrt(total/float(p.e)+uintBitsToFloat(p.d)) : 1.0;
     if(lane==0) { put(p.b,inverse); put(p.b+1,half_rtne(max(inverse*peak/127.0,1.0/16777216.0))); }
 }
+// A thread's four values with their weights. They load at once, before the
+// caller waits for anything else.
+void load_values(out float x[4],out float weight[4]) {
+    [[unroll]] for(uint k=0;k<4;k++) x[k]=quantized_value(row*256+k*64+lane), weight[k]=1.0;
+    if(p.d!=0) [[unroll]] for(uint k=0;k<4;k++) weight[k]=readf(p.d+row*256+k*64+lane);
+}
 // Q8 blocks of the token's values from its RMS factor and scale; or, with
 // ops 27's and 34's g, h and i, the activations of h tokens together at g
 // (see muse_rows), i values each.
-void quantize_values(float inverse,float scale,uint pack) {
-    for(uint k=0;k<4;k++) {
+void quantize_loaded(float x[4],float weight[4],float inverse,float scale,uint pack) {
+    [[unroll]] for(uint k=0;k<4;k++) {
         uint i=row*256+k*64+lane;
-        float y=quantized_value(i)*(p.d!=0 ? readf(p.d+i) : 1.0)*inverse;
+        float y=x[k]*weight[k]*inverse;
         int code=clamp(int(roundEven(y/scale)),-127,127);
         int sum=subgroupClusteredAdd(code,32);
         uint bits=uint(code)&255u;
@@ -505,6 +515,11 @@ void quantize_values(float inverse,float scale,uint pack) {
         if(lane%32==0) { put(q,scale); w[q+9]=uint(sum); }
         if(lane%4==0) w[q+1+(lane%32)/4]=packed;
     }
+}
+void quantize_values(float inverse,float scale,uint pack) {
+    float x[4], weight[4];
+    load_values(x,weight);
+    quantize_loaded(x,weight,inverse,scale,pack);
 }
 // 33 (decode): op 30 and op 27 in one, each workgroup reducing the
 // token's block statistics itself. a x, b branch or 0, c branch factor
@@ -527,8 +542,10 @@ void quantize_token() {
 // absolute maximum, the largest of the 64 at e (a fused SwiGLU's): the same
 // scale, bit for bit.
 void quantize_peak() {
+    float x[4], weight[4];
+    load_values(x,weight);
     float peak=max64(readf(p.e+lane));
-    quantize_values(1.0,half_rtne(max(peak/127.0,1.0/16777216.0)),p.h);
+    quantize_loaded(x,weight,1.0,half_rtne(max(peak/127.0,1.0/16777216.0)),p.h);
 }
 // Sliding-window K/V: values rounded to BF16 with ties to even, as the
 // model's spec stores them, held exactly in FP16 (saturating at 65504) so

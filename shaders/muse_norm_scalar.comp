@@ -62,7 +62,6 @@ vec2 reduce_blocks(uint blocks) {
     barrier();
     return totals;
 }
-float norm_weight(uint i) { return p.norm_weight!=0 ? readf(p.norm_weight+i) : 1.0; }
 
 void main() {
     uint tid=gl_LocalInvocationIndex, blocks=p.width/32, token=gl_WorkGroupID.y;
@@ -73,22 +72,24 @@ void main() {
     // Without wave64 the trees would differ: poison the output.
     float poison=gl_SubgroupSize==64 ? 0.0 : uintBitsToFloat(0x7fc00000u);
     bool head=tid%32==0;
-    // Every input loads first: the residual and the next norm's weight do
-    // not wait for the branch's factor.
-    float v[MAX_PARTS], x[MAX_PARTS];
-    [[unroll]] for(uint k=0;k<MAX_PARTS;k++) {
+    // Every input loads first, the weights included: nothing here waits for
+    // another load or for a reduction.
+    float v[MAX_PARTS], x[MAX_PARTS], branch_weight[MAX_PARTS], weight[MAX_PARTS];
+    [[unroll]] for(uint k=0;k<MAX_PARTS;k++) x[k]=readf(residual+min(1024*k+tid,p.width-1)), weight[k]=1.0;
+    if(p.norm_weight!=0) [[unroll]] for(uint k=0;k<MAX_PARTS;k++) weight[k]=readf(p.norm_weight+min(1024*k+tid,p.width-1));
+    if(p.branch!=0) [[unroll]] for(uint k=0;k<MAX_PARTS;k++) {
         uint i=min(1024*k+tid,p.width-1);
-        x[k]=readf(residual+i);
-        if(p.branch!=0) v[k]=readf(branch+i);
+        v[k]=readf(branch+i);
+        branch_weight[k]=readf(p.branch_weight+i);
     }
     float inv=0;
     if(p.branch!=0) {
         [[unroll]] for(uint k=0;k<MAX_PARTS;k++) {
-            uint at=1024*k+tid, i=min(at,p.width-1);
+            uint at=1024*k+tid;
             float b=v[k];
             float ss=subgroupClusteredAdd(b*b,32);
             if(head && at<p.width) block_sum[at/32]=ss, block_peak[at/32]=0;
-            v[k]=b*readf(p.branch_weight+i);
+            v[k]=b*branch_weight[k];
         }
         barrier();
         inv=inversesqrt(reduce_blocks(blocks).x/float(p.width)+uintBitsToFloat(p.post_eps));
@@ -98,7 +99,7 @@ void main() {
         float y=x[k];
         if(p.branch!=0) y+=v[k]*inv;
         v[k]=y;
-        float ss=subgroupClusteredAdd(y*y,32), peak=subgroupClusteredMax(abs(y*norm_weight(min(1024*k+tid,p.width-1))),32);
+        float ss=subgroupClusteredAdd(y*y,32), peak=subgroupClusteredMax(abs(y*weight[k]),32);
         if(head && at<p.width) block_sum[at/32]=ss, block_peak[at/32]=peak;
     }
     barrier();
@@ -119,7 +120,7 @@ void main() {
         // Whole Q8 blocks of 32 threads leave together.
         if(i>=p.width) break;
         if(p.sum!=0) w[sum+i]=floatBitsToUint(v[k]);
-        float y=v[k]*norm_weight(i)*inverse;
+        float y=v[k]*weight[k]*inverse;
         int code=clamp(int(roundEven(y/scale)),-127,127);
         int total=subgroupClusteredAdd(code,32);
         uint bits=uint(code)&255u;

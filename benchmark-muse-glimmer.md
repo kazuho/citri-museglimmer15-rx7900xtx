@@ -210,8 +210,11 @@ Since then prompt batches also divide the waves of full attention: four score tw
 
 Eight-row verifications gain nothing from this (21.91 ms either way) and keep their kernel.
 
+**Loads of the small steps together.** The norms between the matrices, the quantizer after the fused SwiGLU and the prompt batches' norm statistics loaded their values, waited (for a reduction, or once per 64 values) and only then loaded the weights. Now values and weights load at once. An 8-row check takes 19.68 ms from 20.03; at 59,256 positions (Python, greedy) plain decoding reaches 51.2 tok/s from 50.2 and DFlash2 167.1 from 165.1, with the same output. With Mesa 26 the check takes 20.49 ms from 20.59. Without all small steps the check at 59,000 positions would take 20.4 ms where it took 21.9 before this change; the norms were 0.9 ms of that.
+
 Tried without gain:
 
+- The rotation of queries and keys with all its loads at once: no faster, and the output changes in the last bits.
 - Full attention of prompt batches with sixteen waves per workgroup, so that a chunk is unpacked once for all sixteen query heads of a K/V head: 7.57 ms from 7.95 for the layer alone, but a whole batch takes 362.7 ms from 360.8 at 30,000 positions and 392.5 from 394.3 at 52,000.
 - Full attention: two staging buffers, so that a step needs one barrier; 36 or 72 splits instead of 48; operands loaded one to four tiles ahead.
 - Sliding-window attention: loading the next slots ahead (22.42 ms from 22.19 for the whole verification).
