@@ -212,6 +212,7 @@ Eight-row verifications gain nothing from this (21.91 ms either way) and keep th
 
 Tried without gain:
 
+- Full attention of prompt batches with sixteen waves per workgroup, so that a chunk is unpacked once for all sixteen query heads of a K/V head: 7.57 ms from 7.95 for the layer alone, but a whole batch takes 362.7 ms from 360.8 at 30,000 positions and 392.5 from 394.3 at 52,000.
 - Full attention: two staging buffers, so that a step needs one barrier; 36 or 72 splits instead of 48; operands loaded one to four tiles ahead.
 - Sliding-window attention: loading the next slots ahead (22.42 ms from 22.19 for the whole verification).
 - Reading the next projection's weights beside full attention: 22.24 ms from 22.14 at best.
