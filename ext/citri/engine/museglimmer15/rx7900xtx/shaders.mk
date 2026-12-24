@@ -23,6 +23,11 @@ SHADERS = decode_muse decode_muse_prompt dflash2_top16 muse_attention muse_atten
     tile_matvec tile_prompt
 all: $(addprefix build/,$(addsuffix .spv,$(SHADERS)))
 
+# Verification and the drafter's block pass data through shared memory across
+# barriers alone, and gain from saying so (see the script).
+RUBY ?= ruby
+RELAX = ext/citri/engine/museglimmer15/rx7900xtx/relax-shared-memory.rb
+
 build/decode_muse.spv: shaders/decode.comp shaders/sampling_ops.glsl shaders/token_dispatch.glsl shaders/wave_sum64.glsl | build
 	glslc --target-env=vulkan1.3 -DMUSE -O $< -o $@
 
@@ -72,17 +77,20 @@ build/muse_prompt_attention.spv: shaders/muse_prompt_attention.comp | build
 build/muse_prompt_attention4.spv: shaders/muse_prompt_attention.comp | build
 	glslc --target-env=vulkan1.3 -DWAVES=4 -O $< -o $@
 
-build/muse_prompt_attention4_short.spv: shaders/muse_prompt_attention.comp | build
-	glslc --target-env=vulkan1.3 -DREGISTER_QUERIES -DWAVES=4 -O $< -o $@
+build/muse_prompt_attention4_short.spv: shaders/muse_prompt_attention.comp $(RELAX) | build
+	glslc --target-env=vulkan1.3 -DREGISTER_QUERIES -DWAVES=4 -O $< -o $@.strict
+	$(RUBY) $(RELAX) $@.strict $@
 
 build/muse_prompt_attention_full.spv: shaders/muse_prompt_attention.comp | build
 	glslc --target-env=vulkan1.3 -DFULL_CACHE -O $< -o $@
 
-build/muse_prompt_attention_full_short.spv: shaders/muse_prompt_attention.comp | build
-	glslc --target-env=vulkan1.3 -DREGISTER_QUERIES -DFULL_CACHE -O $< -o $@
+build/muse_prompt_attention_full_short.spv: shaders/muse_prompt_attention.comp $(RELAX) | build
+	glslc --target-env=vulkan1.3 -DREGISTER_QUERIES -DFULL_CACHE -O $< -o $@.strict
+	$(RUBY) $(RELAX) $@.strict $@
 
-build/muse_prompt_attention_short.spv: shaders/muse_prompt_attention.comp | build
-	glslc --target-env=vulkan1.3 -DREGISTER_QUERIES -O $< -o $@
+build/muse_prompt_attention_short.spv: shaders/muse_prompt_attention.comp $(RELAX) | build
+	glslc --target-env=vulkan1.3 -DREGISTER_QUERIES -O $< -o $@.strict
+	$(RUBY) $(RELAX) $@.strict $@
 
 build/muse_rows1.spv: shaders/muse_rows.comp | build
 	glslc --target-env=vulkan1.3 -DTOKENS=1 -O $< -o $@
@@ -111,11 +119,13 @@ build/muse_rows_swiglu8.spv: shaders/muse_rows.comp | build
 build/muse_selector.spv: shaders/muse_selector.comp | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
 
-build/muse_verify_f16.spv: shaders/muse_verify_f16.comp | build
-	glslc --target-env=vulkan1.3 -O $< -o $@
+build/muse_verify_f16.spv: shaders/muse_verify_f16.comp $(RELAX) | build
+	glslc --target-env=vulkan1.3 -O $< -o $@.strict
+	$(RUBY) $(RELAX) $@.strict $@
 
-build/muse_verify_int8.spv: shaders/muse_verify_int8.comp shaders/private_words.glsl | build
-	glslc --target-env=vulkan1.3 -O $< -o $@
+build/muse_verify_int8.spv: shaders/muse_verify_int8.comp shaders/private_words.glsl $(RELAX) | build
+	glslc --target-env=vulkan1.3 -O $< -o $@.strict
+	$(RUBY) $(RELAX) $@.strict $@
 
 build/muse_verify_rows2.spv: shaders/muse_verify_rows.comp shaders/compact_dot.glsl shaders/private_words.glsl shaders/tile_dot.glsl | build
 	glslc --target-env=vulkan1.3 -DTOKENS=2 -O $< -o $@
@@ -135,8 +145,9 @@ build/muse_verify_rows_swiglu4.spv: shaders/muse_verify_rows.comp shaders/compac
 build/muse_verify_rows_swiglu8.spv: shaders/muse_verify_rows.comp shaders/compact_dot.glsl shaders/private_words.glsl shaders/tile_dot.glsl | build
 	glslc --target-env=vulkan1.3 -DSWIGLU -DTOKENS=8 -O $< -o $@
 
-build/muse_verify_swiglu.spv: shaders/muse_verify_int8.comp shaders/private_words.glsl | build
-	glslc --target-env=vulkan1.3 -DSWIGLU -O $< -o $@
+build/muse_verify_swiglu.spv: shaders/muse_verify_int8.comp shaders/private_words.glsl $(RELAX) | build
+	glslc --target-env=vulkan1.3 -DSWIGLU -O $< -o $@.strict
+	$(RUBY) $(RELAX) $@.strict $@
 
 build/prepare.spv: shaders/prepare.comp shaders/token_dispatch.glsl | build
 	glslc --target-env=vulkan1.3 -O $< -o $@

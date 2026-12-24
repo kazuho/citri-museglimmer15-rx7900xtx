@@ -26,7 +26,7 @@ end
 
 desc 'Compile Vulkan shaders and quantization tables'
 task shaders: :submodule do
-  sh 'make', '-f', 'ext/citri/engine/museglimmer15/rx7900xtx/shaders.mk', '-j', JOBS, 'all'
+  sh 'make', '-f', 'ext/citri/engine/museglimmer15/rx7900xtx/shaders.mk', '-j', JOBS, "RUBY=#{RbConfig.ruby}", 'all'
 end
 
 desc 'Build Citri'
