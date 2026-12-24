@@ -118,3 +118,47 @@ int citri_compact_tiles(int type,const uint8_t *src,uint32_t *dst,int cols,int r
     }
     return 0;
 }
+
+// Q4_K whose super-blocks each use one scale and one minimum, as strips of
+// sixteen rows side by side: for each 32 columns, row 0's four code words,
+// then row 1's, ... (word m holds columns 8m..8m+3 in its low nibbles and
+// 8m+4..8m+7 in its high ones), and after the strip's codes, for each 256
+// columns, a word per row: the FP16 products d*scale and dmin*-minimum that
+// the kernels use, rounded as the shaders' half_round. 33 bytes per 64
+// weights instead of the GGUF's 36.
+int citri_row_strips(const uint8_t *src,uint32_t *dst,int cols,int rows) {
+    if (cols%256 || rows%16) return -1;
+    int groups=cols/256;
+    size_t row_bytes=(size_t)groups*144, strip_words=(size_t)groups*528;
+    #pragma omp parallel for num_threads(4) schedule(static)
+    for (int strip=0;strip<rows/16;strip++) {
+        const uint8_t *in=src+strip*16*row_bytes;
+        uint32_t *codes=dst+strip*strip_words, *factors=codes+(size_t)groups*512;
+        for (int g=0;g<groups;g++) {
+            uint32_t packed[512], products[16];
+            for (int r=0;r<16;r++) {
+                const uint8_t *b=in+r*row_bytes+g*(size_t)144;
+                // Eight bytes hold word m of blocks c (low nibbles) and c+1.
+                for (int c=0;c<8;c+=2) for (int m=0;m<4;m++) {
+                    uint64_t pair, low;
+                    memcpy(&pair,b+16+16*c+8*m,8);
+                    low=pair&0x0f0f0f0f0f0f0f0full;
+                    packed[64*c+4*r+m]=(uint32_t)(low|low>>28);
+                    low=pair>>4&0x0f0f0f0f0f0f0f0full;
+                    packed[64*(c+1)+4*r+m]=(uint32_t)(low|low>>28);
+                }
+                ggml_fp16_t d[2], half[2];
+                float full[2];
+                memcpy(d,b,4);
+                ggml_fp16_to_fp32_row(d,full,2);
+                full[0]*=(float)(b[4]&63);
+                full[1]*=-(float)(b[8]&63);
+                ggml_fp32_to_fp16_row(full,half,2);
+                memcpy(products+r,half,4);
+            }
+            memcpy(codes+g*(size_t)512,packed,sizeof packed);
+            memcpy(factors+g*(size_t)16,products,sizeof products);
+        }
+    }
+    return 0;
+}

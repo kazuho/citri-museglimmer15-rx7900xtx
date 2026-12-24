@@ -481,15 +481,27 @@ void quant_scale() {
     float inverse=p.d!=0 ? inversesqrt(total/float(p.e)+uintBitsToFloat(p.d)) : 1.0;
     if(lane==0) { put(p.b,inverse); put(p.b+1,half_rtne(max(inverse*peak/127.0,1.0/16777216.0))); }
 }
-// Q8 blocks of the token's values from its RMS factor and scale.
-void quantize_values(float inverse,float scale) {
+// Q8 blocks of the token's values from its RMS factor and scale; or, with
+// ops 27's and 34's g, h and i, the activations of h tokens together at g
+// (see muse_rows), i values each.
+void quantize_values(float inverse,float scale,uint pack) {
     for(uint k=0;k<4;k++) {
         uint i=row*256+k*64+lane;
         float y=quantized_value(i)*(p.d!=0 ? readf(p.d+i) : 1.0)*inverse;
         int code=clamp(int(roundEven(y/scale)),-127,127);
         int sum=subgroupClusteredAdd(code,32);
-        uint q=p.f+(i/32)*10, bits=uint(code)&255u;
+        uint bits=uint(code)&255u;
         uint packed=bits|(subgroupShuffleXor(bits,1)<<8)|(subgroupShuffleXor(bits,2)<<16)|(subgroupShuffleXor(bits,3)<<24);
+#ifdef PROMPT
+        if(pack!=0) {
+            uint group=p.g+row*72*pack;
+            if(i==0) put(p.g+(p.i/256)*72*pack+token,scale);
+            if(lane%32==0) w[group+64*pack+8*token+(i/32)%8]=uint(sum);
+            if(lane%4==0) w[group+((i%256)/16)*4*pack+4*token+(lane/4)%4]=packed;
+            continue;
+        }
+#endif
+        uint q=p.f+(i/32)*10;
         if(lane%32==0) { put(q,scale); w[q+9]=uint(sum); }
         if(lane%4==0) w[q+1+(lane%32)/4]=packed;
     }
@@ -506,17 +518,17 @@ void quantize_token_reduced() {
     peak=max64(peak);
     float inverse=p.h!=0 ? inversesqrt(total/float(p.i)+uintBitsToFloat(p.h)) : 1.0;
     float scale=half_rtne(max(inverse*peak/127.0,1.0/16777216.0));
-    quantize_values(inverse,scale);
+    quantize_values(inverse,scale,0);
 }
 void quantize_token() {
-    quantize_values(readf(p.e),readf(p.e+1));
+    quantize_values(readf(p.e),readf(p.e+1),p.h);
 }
 // 34 (prompt rows): op 30 and op 27 without a norm, from the token's
 // absolute maximum, the largest of the 64 at e (a fused SwiGLU's): the same
 // scale, bit for bit.
 void quantize_peak() {
     float peak=max64(readf(p.e+lane));
-    quantize_values(1.0,half_rtne(max(peak/127.0,1.0/16777216.0)));
+    quantize_values(1.0,half_rtne(max(peak/127.0,1.0/16777216.0)),p.h);
 }
 // Sliding-window K/V: values rounded to BF16 with ties to even, as the
 // model's spec stores them, held exactly in FP16 (saturating at 65504) so

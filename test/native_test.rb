@@ -14,6 +14,29 @@ class NativeTest < Minitest::Test
     assert_raises(RangeError) { Citri::Engine::MuseGlimmer15::RX7900XTX::Weights.ggml_fp32_to_fp16_row(packed, 'abc', 2) }
   end
 
+  # Strips hold the words of the compact tiles, by row, and the products of
+  # each super-block's scale and minimum.
+  def test_row_strips_hold_the_compact_tiles_codes
+    weights = Citri::Engine::MuseGlimmer15::RX7900XTX::Weights
+    cols, rows, groups = 512, 32, 2
+    random = Random.new(1)
+    d, dmin, scale, minimum = 0x1400, 0x1000, 37, 21 # 2**-10 and 2**-11
+    source = Array.new(rows*groups) { [d, dmin, *[scale]*4, *[minimum]*8].pack('S<2C12') + random.bytes(128) }.join
+    tiles, strips = "\0"*(rows*groups*144), "\0"*(rows*groups*132)
+    assert_equal 0, weights.compact_tiles(12, source, tiles, cols, rows)
+    assert_equal 0, weights.row_strips(source, strips, cols, rows)
+    tiles, strips = [tiles, strips].map { |data| data.unpack('L<*') }
+    blocks = cols/32
+    (0...rows).to_a.product((0...blocks).to_a, (0...4).to_a) do |row, block, word|
+      i = row*blocks+block
+      assert_equal tiles[i/32*144+32*word+i%32], strips[row/16*blocks*66+64*block+4*(row%16)+word]
+    end
+    factors = [scale*2.0**-10, -minimum*2.0**-11]
+    half = [factors.pack('e*')].map { |f| out = "\0"*4; weights.ggml_fp32_to_fp16_row(f, out, 2); out.unpack1('L<') }.first
+    2.times { |strip| assert_equal [half]*(16*groups), strips[(strip*66+64)*blocks, 16*groups] }
+    refute_equal 0, weights.row_strips(source, "\0"*(rows*groups*132), cols, 8)
+  end
+
   def test_mapping_views_track_bounds_and_lifetime
     Tempfile.create('citri-weights') do |f|
       f.write('01234567')

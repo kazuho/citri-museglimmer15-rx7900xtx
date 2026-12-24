@@ -1,13 +1,15 @@
 #!/usr/bin/env ruby
 # Time one Muse Glimmer prefill projection for a 512-token batch: a real
-# Q4_K weight tensor from MODEL in the compact tile layout, and random
+# Q4_K weight tensor from MODEL in the engine's tile layout, and random
 # int8 activations with one scale per token in Q8 blocks. Prints the median
 # time per dispatch of 21 runs (20 dispatches each) after five warm-ups and
 # the int8 operation rate (two per weight per token).
 # LAYERS=N rotates over the tensor of N layers from TENSOR's, so that the weights do
 # not stay in the 96 MB Infinity Cache. VERIFY=1 times muse_verify_int8's
 # grid for TOKENS rows (default 16); TILE=1 times tile_prompt for them
-# (8 rows per workgroup row). TOKEN_TILE=N: tokens per workgroup (default 128).
+# (8 rows per workgroup row; not for strips).
+# TILES=1 keeps the GGUF-sized tiles, which the ablation shaders and
+# muse_verify_rows read, for Q4_K that the engine stores in strips. TOKEN_TILE=N: tokens per workgroup (default 128).
 require_relative '../lib/citri/engine/museglimmer15/rx7900xtx/compute'
 require_relative '../lib/citri/engine/museglimmer15/rx7900xtx/gguf'
 require_relative '../lib/citri/engine/museglimmer15/rx7900xtx/weights'
@@ -20,8 +22,8 @@ cols, rows = tensor.dims
 verify = ENV['VERIFY'] == '1'
 # SWIGLU=1 (with VERIFY=1): the tensor is ffn_gate, paired with ffn_up.
 swiglu = ENV['SWIGLU'] == '1'
-# GRID_ROWS=N (with VERIFY=1): N rows per workgroup (muse_verify_rows; a
-# SWIGLU pair also sets the second format).
+# GRID_ROWS=N (with VERIFY=1): N rows per workgroup (32 for muse_rows; 8 for
+# muse_verify_rows, where a SWIGLU pair also sets the second format).
 grid_rows = ENV['GRID_ROWS'] && Integer(ENV['GRID_ROWS'])
 tile = ENV['TILE'] == '1'
 batch = verify || tile ? Integer(ENV.fetch('TOKENS', 16)) : 512
@@ -30,17 +32,20 @@ first = tensor.name[/\Ablk\.(\d+)\./, 1].to_i
 tensors = (first...first+layers).map { |l| model.tensors.fetch(tensor.name.sub(/\Ablk\.\d+\./, "blk.#{l}.")) }
 tensors += tensors.map { |t| model.tensors.fetch(t.name.sub('ffn_gate', 'ffn_up')) } if swiglu
 blocks = cols/32
+weights = Citri::Engine::MuseGlimmer15::RX7900XTX::Weights
+strips = ENV['TILES'] != '1' && tensor.type == 'Q4_K' && (rows % 32).zero? && weights.shared_q4k_scales?(model.path, tensor)
+row_bytes = strips ? weights.strip_row_size(tensor) : weights.row_size(tensor)
 tables = File.binread(File.expand_path('../build/iq-tables.bin', __dir__))
 layout = {}
 words = 0
-{ weights: tensors.size*((Citri::Engine::MuseGlimmer15::RX7900XTX::Weights.row_size(tensor)*rows+3)/4+15)/16*16, stats: batch*rows/4, qx: [batch,16].max*blocks*10, out: batch*rows, tables: tables.bytesize/4 }.each do |name, n|
+{ weights: tensors.size*((row_bytes*rows+3)/4+15)/16*16, stats: batch*rows/4, qx: [batch,16].max*blocks*10, out: batch*rows, tables: tables.bytesize/4 }.each do |name, n|
   layout[name] = words
   words += (n+15)/16*16
 end
 vk.open(words*4, shader) do |ctx, arena|
   puts vk.device_name(ctx).to_s
-  stride = ((Citri::Engine::MuseGlimmer15::RX7900XTX::Weights.row_size(tensor)*rows+3)/4+15)/16*16
-  File.open(model.path, 'rb') { |io| tensors.each_with_index { |t, l| Citri::Engine::MuseGlimmer15::RX7900XTX::Weights.load(io, t, arena+(layout[:weights]+l*stride)*4, false, tile_words: :compact) } }
+  stride = ((row_bytes*rows+3)/4+15)/16*16
+  File.open(model.path, 'rb') { |io| tensors.each_with_index { |t, l| Citri::Engine::MuseGlimmer15::RX7900XTX::Weights.load(io, t, arena+(layout[:weights]+l*stride)*4, false, tile_words: strips ? :strips : :compact) } }
   rng = Random.new(5)
   qx = (0...[batch,16].max).map do |t|
     scale = [rng.rand(0.001..0.01)].pack('e')
@@ -53,8 +58,8 @@ vk.open(words*4, shader) do |ctx, arena|
   arena[layout[:tables]*4, tables.bytesize] = tables
   vk.check(vk.upload(ctx))
   code = File.binread(shader)
-  format = 32 + Citri::Engine::MuseGlimmer15::RX7900XTX::GGUF::TYPES.index(tensor.type)
-  vk.check(vk.add_wave32_variant(ctx, code, code.bytesize, 2, [format, grid_rows && swiglu ? format : 0].pack('L2')))
+  format = strips ? 47 : 32 + Citri::Engine::MuseGlimmer15::RX7900XTX::GGUF::TYPES.index(tensor.type)
+  vk.check(vk.add_wave32_variant(ctx, code, code.bytesize, 2, [format, grid_rows && swiglu && !strips ? format : 0].pack('L2')))
   REPEATS = Integer(ENV.fetch('REPEATS', 20))
   REPEATS.times do |i|
     weights = layout[:weights]+(i%layers)*stride

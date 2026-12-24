@@ -24,8 +24,10 @@ layout(binding=0,std430) buffer Arena { uint w[]; };
 // bits (eps 0: no norm); width: a multiple of 32, at most 8,192.
 // Prompt rows (verification windows, the drafter's block): workgroup row y
 // is token row y, and the token-local operands advance by their strides.
+// packed: unless 0, the activations of this many tokens lie together at qx
+// (see muse_rows).
 layout(push_constant) uniform Params { uint branch,branch_weight,residual,sum,norm_weight,qx,post_eps,eps,width,
-    branch_stride,residual_stride,sum_stride,qx_stride; } p;
+    branch_stride,residual_stride,sum_stride,qx_stride,packed; } p;
 uint branch, residual, sum, qx;
 #define MAX_PARTS 8
 #define MAX_BLOCKS 256
@@ -120,9 +122,17 @@ void main() {
         float y=v[k]*norm_weight(i)*inverse;
         int code=clamp(int(roundEven(y/scale)),-127,127);
         int total=subgroupClusteredAdd(code,32);
-        uint q=qx+(i/32)*10, bits=uint(code)&255u;
+        uint bits=uint(code)&255u;
         uint packed=bits|(subgroupShuffleXor(bits,1)<<8)|(subgroupShuffleXor(bits,2)<<16)|(subgroupShuffleXor(bits,3)<<24);
-        if(lane==0) { w[q]=floatBitsToUint(scale); w[q+9]=uint(total); }
-        if(lane%4==0) w[q+1+lane/4]=packed;
+        if(p.packed!=0) {
+            uint group=p.qx+(i/256)*72*p.packed;
+            if(i==0) w[p.qx+(p.width/256)*72*p.packed+token]=floatBitsToUint(scale);
+            if(lane==0) w[group+64*p.packed+8*token+(i/32)%8]=uint(total);
+            if(lane%4==0) w[group+((i%256)/16)*4*p.packed+4*token+(lane/4)%4]=packed;
+        } else {
+            uint q=qx+(i/32)*10;
+            if(lane==0) { w[q]=floatBitsToUint(scale); w[q+9]=uint(total); }
+            if(lane%4==0) w[q+1+lane/4]=packed;
+        }
     }
 }

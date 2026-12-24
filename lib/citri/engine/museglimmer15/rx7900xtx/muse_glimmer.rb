@@ -12,6 +12,11 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       layout = %w[Q2_K Q3_K IQ1_S IQ1_M].include?(type) ? nil : :compact
       [type, [32 + GGUF::TYPES.index(type), layout]]
     end.freeze
+    # Q4_K whose super-blocks each have one scale and minimum, in strips of
+    # sixteen rows (Weights' :strips) that kernels of their own read:
+    # muse_rows, muse_verify_int8 and muse_matrix_int8. GGUF's type 15 is
+    # Q8_K, which files never hold.
+    STRIP_FORMAT = 32 + 15
     # Formats whose blocks qwen4_backbone_wmma scales (prompt batches).
     BACKBONE_FORMATS = %w[Q4_K Q5_K Q6_K Q8_0 IQ4_XS IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S].map { |type| TILES.fetch(type).first }.freeze
     # llama.cpp normalizes the attention and FFN outputs with this epsilon.
@@ -77,11 +82,12 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # Prompt projections of one input (Q/K/V/gate, FFN gate and up) run
     # without barriers between them, so that the small K and V products
     # share the GPU with the others.
-    PROMPT_PROJECTIONS = %w[muse_matrix_int8 muse_matrix_int8_64 muse_matrix_swiglu muse_matrix_swiglu_64 muse_matrix_f16 muse_matrix_f16_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 qwen4_backbone_wmma tile_prompt qwen4_verify_partial muse_verify_rows2 muse_verify_rows4 muse_verify_rows8].freeze
+    PROMPT_PROJECTIONS = %w[muse_matrix_int8 muse_matrix_int8_64 muse_matrix_swiglu muse_matrix_swiglu_64 muse_matrix_f16 muse_matrix_f16_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 qwen4_backbone_wmma tile_prompt qwen4_verify_partial muse_verify_rows2 muse_verify_rows4 muse_verify_rows8 muse_rows2 muse_rows4 muse_rows8].freeze
     def build_prompt_schedule
       # Each schedule (the prompt batch, verification widths) fuses its own.
       @fused_stats = {}
       @peak_of = {}
+      @packed = packed_inputs
       @expanded_for = @expanded_until = nil
       @unjoined_ops = @dispatches.select { |kernel, _, _, unjoined| kernel == 0 && unjoined }.to_h { |_, _, a| [a.object_id, true] }
       super
@@ -152,7 +158,25 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def decode_shader = 'decode_muse'
     def attention_shader = 'muse_attention'
     def tile_formats = TILES
-    WAVE32 = (%w[tile_matvec qwen4_backbone_wmma muse_matrix_int8 muse_matrix_int8_64 muse_matrix_swiglu muse_matrix_swiglu_64 muse_matrix_f16 muse_matrix_f16_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 muse_prompt_attention muse_prompt_attention4 muse_prompt_attention_full muse_prompt_attention_short muse_prompt_attention4_short muse_prompt_attention_full_short] + [2, 4, 8].flat_map { |t| ["muse_verify_rows#{t}", "muse_verify_rows_swiglu#{t}"] }).freeze
+    def weight_layout(tensor) = strips?(tensor) ? :strips : super
+    def projection_format(tensor) = strips?(tensor) ? STRIP_FORMAT : super
+    def projection_shader(first, second)
+      return super unless first == STRIP_FORMAT
+      raise 'gate and up need the same format' unless [0, first].include?(second)
+      second.zero? ? 'muse_rows1' : 'muse_rows_swiglu1'
+    end
+
+    def projection_layout(cols, rows, first, second)
+      kernel, groups = super
+      [kernel, first == STRIP_FORMAT ? rows/32 : groups]
+    end
+
+    # The kernels read strips in vectors of four words.
+    def weight(name)
+      @words = (@words + 15) & ~15 unless @owner || @weights.key?(@layer ? "blk.#{@layer}.#{name}" : name)
+      super
+    end
+    WAVE32 = (%w[tile_matvec qwen4_backbone_wmma muse_matrix_int8 muse_matrix_int8_64 muse_matrix_swiglu muse_matrix_swiglu_64 muse_matrix_f16 muse_matrix_f16_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 muse_prompt_attention muse_prompt_attention4 muse_prompt_attention_full muse_prompt_attention_short muse_prompt_attention4_short muse_prompt_attention_full_short] + [1, 2, 4, 8].flat_map { |t| %w[muse_verify_rows muse_verify_rows_swiglu muse_rows muse_rows_swiglu].map { |name| "#{name}#{t}" } }).freeze
     def variant_loader(shader) = WAVE32.include?(shader) ? :add_wave32_variant : super
     # Matrix prompt attention stages each K/V chunk for this many query heads.
     def prompt_attention_waves = 8
@@ -185,19 +209,22 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # the buffers of the path that schedule_projection takes.
     def projection_route(first, second, args)
       rows = args[9]
-      q4 = TILES.fetch('Q4_K').first
       # The drafter's BF16 tensors, expanded to FP16 at load.
       if @batch.between?(2, 16) && first == 1 && second.zero? && (args[3] % 64).zero? && (rows % 16).zero? &&
          args[6].zero? && args[7].zero? && ENV['CITRI_MUSE_VERIFY_TILE'] != '1'
         return :verify_f16
       end
+      # Strips have kernels for 2 to 16 rows and for whole panels.
+      if first == STRIP_FORMAT
+        raise 'gate and up need the same format' unless [0, first].include?(second)
+        return :verify if @batch.between?(2, 16)
+        raise ArgumentError, "prompt batches must be at most 16 tokens or a multiple of 128, not #{@batch}" unless (@batch % 128).zero? && (rows % 128).zero?
+        return MuseGlimmer.matrix_rows == 64 ? 'muse_matrix_int8_64' : 'muse_matrix_int8'
+      end
       # muse_verify_rows reads every compact format (gate and up sharing
-      # one); the int8 verification kernels need Q4_K with one scale per
-      # super-block.
-      shared = first == q4 && shared_scales?(args[4]) && (second.zero? || shared_scales?(args[5]))
-      if @batch.between?(2, 16) && first >= 32 && [0, first].include?(second) && (args[3] % 256).zero? &&
-         (rows % 32).zero? && args[7].zero? && ENV['CITRI_MUSE_VERIFY_TILE'] != '1' &&
-         (shared || @batch <= 8 && ENV['CITRI_MUSE_VERIFY_ROWS'] != '0')
+      # one) for up to eight rows.
+      if @batch.between?(2, 8) && first >= 32 && [0, first].include?(second) && (args[3] % 256).zero? &&
+         (rows % 32).zero? && args[7].zero? && ENV['CITRI_MUSE_VERIFY_TILE'] != '1' && ENV['CITRI_MUSE_VERIFY_ROWS'] != '0'
         return :verify
       end
       # Verification widths under eight read each weight once for all rows.
@@ -206,12 +233,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
              BACKBONE_FORMATS.include?(first) && [0, first].include?(second)
         return :tile
       end
-      # int8 matrix products of the 4-bit codes and per-token activations
-      # when every super-block has one scale, else FP16 products of the
-      # weights expanded with their block scales (CITRI_MUSE_BACKBONE=1
-      # selects qwen4_backbone_wmma for comparison).
+      # FP16 products of the weights expanded with their block scales
+      # (CITRI_MUSE_BACKBONE=1 selects qwen4_backbone_wmma for comparison).
       if ENV['CITRI_MUSE_BACKBONE'] || (args[3] % 128).nonzero? then 'qwen4_backbone_wmma'
-      elsif shared && (args[3] % 256).zero? then MuseGlimmer.matrix_rows == 64 ? 'muse_matrix_int8_64' : 'muse_matrix_int8'
       else 'muse_matrix_f16'
       end
     end
@@ -334,20 +358,23 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       rows = args[9]
       params = args.dup
       params[12] = @batch
-      # Verification widths: muse_verify_rows walks eight rows per workgroup
-      # with decode's access pattern and arithmetic, for the smallest of its
-      # token counts that covers the batch. Its integer dot products run on
+      strips = first == STRIP_FORMAT
+      packed = @packed.fetch(args[1], 0)
+      # Verification widths: muse_rows (muse_verify_rows for the other
+      # formats) runs decode's arithmetic for the smallest of its token
+      # counts that covers the batch. Its integer dot products run on
       # the vector units, which bind at 16 rows (the drafter's block), where
       # muse_verify_int8's matrix products are faster. CITRI_MUSE_VERIFY_ROWS=0
       # selects muse_verify_int8 throughout.
-      rows_kernel = @batch <= 8 && ENV['CITRI_MUSE_VERIFY_ROWS'] != '0' && "muse_verify_rows#{'_swiglu' unless second.zero?}#{[2, 4, 8].find { |t| t >= @batch }}"
+      rows_kernel = rows_tokens && "#{strips ? 'muse_rows' : 'muse_verify_rows'}#{'_swiglu' unless second.zero?}#{rows_tokens}"
+      rows_groups = rows/(strips ? 32 : 8)
       if second.zero?
         params[10] = @peak_of.fetch(args[1], 0)
         if rows_kernel
-          @prompt_dispatches << [prompt_kernel(rows_kernel, [first, 0]), params.pack('L16'), rows/8, 1]
+          @prompt_dispatches << [prompt_kernel(rows_kernel, [first, packed]), params.pack('L16'), rows_groups, 1]
           return
         end
-        @prompt_dispatches << [prompt_kernel('muse_verify_int8', [first, 0]), params.pack('L16'), rows/16, 1]
+        @prompt_dispatches << [prompt_kernel('muse_verify_int8', [first, packed]), params.pack('L16'), rows/16, 1]
         return
       end
       sequence = prompt_operations
@@ -361,8 +388,29 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       # clears it for the next layer.
       peaks = @verify_peaks.fetch(rows)
       params[10] = peaks
-      @prompt_dispatches << [prompt_kernel(rows_kernel || 'muse_verify_swiglu', [first, 0]), params.pack('L16'), rows/8, 1]
+      @prompt_dispatches << [prompt_kernel(rows_kernel || 'muse_verify_swiglu', [first, packed]), params.pack('L16'), rows_kernel ? rows_groups : rows/8, 1]
       @fused_stats[stats_op[2].object_id] = [stats_op[2][6], peaks, :peak]
+    end
+
+    def pack_fields(qx, width) = @packed.key?(qx) ? [qx, @packed[qx], width] : []
+
+    # The token count of the muse_rows or muse_verify_rows kernel for the
+    # batch, or nil where muse_verify_int8 runs.
+    def rows_tokens = @batch <= 8 && ENV['CITRI_MUSE_VERIFY_ROWS'] != '0' ? [2, 4, 8].find { |t| t >= @batch } : nil
+
+    # For the verification widths, the quantized inputs that only strip
+    # projections read, each with the number of tokens whose activations lie
+    # together there (see muse_rows): the kernels load them in fewer, larger
+    # pieces. They fit where the tokens' Q8 blocks would go.
+    def packed_inputs
+      return {} unless @batch.between?(2, 16) && ENV['CITRI_MUSE_PACK'] != '0'
+      readers = @dispatches.select { |kernel, _, _| kernel.is_a?(Integer) && kernel >= KERNELS.size }.group_by { |_, _, args| args[1] }
+      direct = @dispatches.select { |kernel, _, _| kernel == :direct }.flat_map { |_, _, args| args[1].unpack('L*') }
+      readers.select do |qx, ops|
+        size = @strides.fetch(qx)*@batch
+        direct.none? { |word| word >= qx && word < qx+size } &&
+          ops.all? { |kernel, _, args| (key = @variants.key(kernel)) && key.first == STRIP_FORMAT && projection_route(*key, args) == :verify }
+      end.transform_values { rows_tokens || 16 }
     end
 
     def prompt_op(kernel, groups, args, first, count)
@@ -375,11 +423,11 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
           peaks = @redirected_stats[1]
           @redirected_stats = nil
           @peak_of[qx] = peaks
-          prompt_op(0, groups, [34, x, b, factor, norm_weight, peaks, qx] + [0]*9, first, count)
+          prompt_op(0, groups, [34, x, b, factor, norm_weight, peaks, qx, *pack_fields(qx, width)].then { |a| a + [0]*(16-a.size) }, first, count)
           return
         end
         prompt_op(0, 1, [30, stats, scale, blocks, eps, width] + [0]*10, first, count)
-        prompt_op(0, groups, [27, x, b, factor, norm_weight, scale, qx] + [0]*9, first, count)
+        prompt_op(0, groups, [27, x, b, factor, norm_weight, scale, qx, *pack_fields(qx, width)].then { |a| a + [0]*(16-a.size) }, first, count)
         return
       end
       if kernel.zero? && (fused = @fused_stats&.[](args.object_id))
@@ -443,7 +491,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def prepare_prompt_workspace
       # muse_matrix_f16's activations (reserved before the prompt parameters,
       # which follow the arena's words).
-      if (@batch % 128).zero? && @weights.each_value.any? { |o, t, _| t.dims.size == 2 && BACKBONE_FORMATS.include?(TILES[t.type]&.first) && !shared_scales?(o) }
+      if (@batch % 128).zero? && @weights.each_value.any? { |_, t, _| t.dims.size == 2 && BACKBONE_FORMATS.include?(TILES[t.type]&.first) && !strips?(t) }
         @expanded ||= reserve(@batch * [meta('feed_forward_length'), @emb].max / 2)
       end
       @gate_up_rows = {}
@@ -537,19 +585,17 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # minimum across each super-block's eight sub-blocks (Muse Glimmer's
     # INT4 checkpoints), checked once per file and tensor.
     SHARED_SCALES = {}
-    def shared_scales?(offset)
-      t = weight_tensor(offset)
-      return false unless t&.type == 'Q4_K'
-      path = weight_source(offset)
+    def strips?(t)
+      return false unless t.type == 'Q4_K' && (t.dims[0] % 256).zero? && (t.dims[1] % 32).zero?
+      path = weight_source(t)
       SHARED_SCALES.fetch([path, t.name]) { SHARED_SCALES[[path, t.name]] = Weights.shared_q4k_scales?(path, t) }
     end
 
-    def weight_tensor(offset) = @weights.each_value.find { |o, _| o == offset }&.[](1)
-    def weight_source(_offset) = @model.path
+    def weight_source(_tensor) = @model.path
 
     def weight_row_bytes(t, expand)
       raise "unsupported weight format #{t.type} in #{t.name}" if expand
-      Weights.row_size(t)
+      strips?(t) ? Weights.strip_row_size(t) : Weights.row_size(t)
     end
 
     def upload_extra_parameters(arena)
@@ -623,7 +669,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         else
           # Token-local operands: the branch, residual, sum and Q8 out.
           strides = [params[0], params[2], params[3], params[5]].map { |addr| addr.zero? ? 0 : @strides.fetch(addr) }
-          result << [:direct, nil, [kernel, (params + strides).fill(0, 13...16).pack('L16'), 1, rows]]
+          result << [:direct, nil, [kernel, (params + strides + [@packed.fetch(params[5], 0)]).fill(0, 14...16).pack('L16'), 1, rows]]
         end
         i += count
       end

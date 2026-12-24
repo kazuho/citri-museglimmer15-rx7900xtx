@@ -69,6 +69,14 @@ static VALUE compact(VALUE self, VALUE format, VALUE input, VALUE output, VALUE 
     return INT2NUM(citri_compact_tiles(type, src, citri_buffer_output(output, bytes), c, r));
 }
 
+static VALUE strips(VALUE self, VALUE input, VALUE output, VALUE cols, VALUE rows) {
+    int c = NUM2INT(cols), r = NUM2INT(rows);
+    if (r < 0 || c <= 0 || c % 256 || r % 4) rb_raise(rb_eArgError, "invalid tile dimensions");
+    size_t blocks = product((size_t)c / 256, r);
+    const void *src = citri_buffer_input(input, product(blocks, 144));
+    return INT2NUM(citri_row_strips(src, citri_buffer_output(output, product(blocks, 132)), c, r));
+}
+
 static VALUE map(VALUE self, VALUE fd, VALUE size) {
     size_t bytes = NUM2SIZET(size);
     void *p = citri_map_weights(NUM2INT(fd), bytes);
@@ -136,6 +144,7 @@ void citri_init_weights(VALUE citri) {
     rb_define_singleton_method(mod, "ggml_fp32_to_bf16_row", bf16_row, 3);
     rb_define_singleton_method(mod, "bf16_planes", bf16_planes, 3);
     rb_define_singleton_method(mod, "compact_tiles", compact, 5);
+    rb_define_singleton_method(mod, "row_strips", strips, 4);
     rb_define_singleton_method(mod, "map_weights", map, 2);
     rb_define_singleton_method(mod, "unmap_weights", unmap, 1);
     rb_define_singleton_method(mod, "gather_rows", gather, 9);

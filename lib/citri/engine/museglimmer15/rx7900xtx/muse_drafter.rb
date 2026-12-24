@@ -143,11 +143,14 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # The output head is the target's.
     def weight(name)
       return super unless name == 'output.weight' && @layer.nil?
-      @head ||= [reserve((Weights.row_size(@target.tensors.fetch(name))*@vocab+3)/4), @target.tensors.fetch(name), false]
+      @head ||= begin
+        t = @target_head = @target.tensors.fetch(name)
+        @words = (@words + 15) & ~15
+        [reserve((weight_row_bytes(t, false)*@vocab+3)/4), t, false]
+      end
     end
 
-    def weight_tensor(offset) = @head&.first == offset ? @head[1] : super
-    def weight_source(offset) = @head&.first == offset ? @target.path : super
+    def weight_source(tensor) = tensor.equal?(@target_head) ? @target.path : super
 
     def upload_extra_parameters(arena)
       super
@@ -267,10 +270,11 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       result = alloc(@emb)
       before = 0
       [[0, PROPOSALS], [PROPOSALS, REST]].each do |first, rows|
-        # muse_verify_rows8 reads the 756 MB head once for up to eight rows,
-        # as verification does.
+        # One kernel reads the head once for up to eight rows, as
+        # verification does.
         params = [0, @quantized.fetch(y)+(first+1)*10*cols/32, logits, cols, offset, 0, 0, 0, @table_offset, @vocab, 0, 0, rows]
-        direct_variant('muse_verify_rows8', [projection_format(t), 0], params, @vocab/8, 1)
+        kernel, group_rows = strips?(t) ? ['muse_rows8', 32] : ['muse_verify_rows8', 8]
+        direct_variant(kernel, [projection_format(t), 0], params, @vocab/group_rows, 1)
         @rest_first = @dispatches.last if first.positive?
         lists = Array.new(2) { reserve(rows*((@vocab+255)/256)*CANDIDATES*2) }
         input, count, pass = logits, @vocab, 0

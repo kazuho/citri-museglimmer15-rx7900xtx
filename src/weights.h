@@ -10,3 +10,4 @@ void citri_ple_rows(const uint32_t *ids, size_t count, uint32_t *history, size_t
                  const uint64_t *multipliers, const uint32_t *offsets, const uint32_t *sizes,
                  size_t per_gram, uint32_t eos, uint32_t *rows);
 int citri_compact_tiles(int type,const uint8_t *src,uint32_t *dst,int cols,int rows);
+int citri_row_strips(const uint8_t *src,uint32_t *dst,int cols,int rows);

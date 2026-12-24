@@ -8,6 +8,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       ggml_row_size(GGUF::TYPES.index(t.type), t.dims.first)
     end
 
+    # Bytes of a row in :strips (Q4_K with one scale and minimum per
+    # super-block, sixteen rows side by side; see citri_row_strips).
+    def self.strip_row_size(t) = t.dims.first / 256 * 132
+
     def self.read_exact(io, size, buffer = nil)
       data = io.read(size, buffer)
       raise EOFError unless data && data.bytesize == size
@@ -22,7 +26,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       # Amortize parallel tile packing across a few MiB of input per read.
       weights_per_chunk = tile_words ? 4 * 1024**2 : 524288
       chunk = [1, weights_per_chunk / cols].max
-      chunk = [4, chunk / 4 * 4].max if tile_words
+      align = tile_words == :strips ? 16 : 4
+      chunk = [align, chunk / align * align].max if tile_words
       if expand && tile_words != :half_planes
         convert = decoder(tensor)
         floats = "\0" * (chunk * cols * 4)
@@ -36,6 +41,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         elsif tile_words == :compact
           status = compact_tiles(GGUF::TYPES.index(tensor.type), data, dest + start*stride, cols, count)
           raise "invalid compact tile for #{tensor.name}" unless status.zero?
+        elsif tile_words == :strips
+          status = row_strips(data, dest + start*strip_row_size(tensor), cols, count)
+          raise "invalid row strips for #{tensor.name}" unless status.zero?
         elsif expand
           convert.call(data, floats, count * cols)
           ggml_fp32_to_fp16_row(floats, dest + start * cols * 2, count * cols)

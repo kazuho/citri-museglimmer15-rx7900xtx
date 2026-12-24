@@ -1,0 +1,123 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Projection of up to TOKENS token rows (1: decode; 2, 4, 8: verification)
+// by Q4_K weights with one scale and minimum per 256, stored as strips of
+// sixteen rows (citri_row_strips), and int8 activations with one scale per
+// token. A workgroup owns 32 rows. Lane l sums row l alone, so that each of
+// its loads is a block of its own row, and lanes 0..15 read consecutive
+// words; the activations are the same for all lanes, which makes them
+// scalar loads. The KSPLIT waves take alternate groups of 256 columns, whose
+// exact int32 sums fold into FP32 with the group's factors, and add up in
+// wave order. Every TOKENS runs the same arithmetic in the same order, so
+// that verification rows are bit-identical to decode's.
+//
+// `packed`: the activations of TOKENS tokens lie together. Group g is
+// 72*TOKENS words: for each sixteen columns, four code words per token; then
+// each token's eight block sums. The tokens' scales follow the last group.
+// Otherwise they are Q8 blocks, token by token (ten words: the scale, eight
+// code words and the codes' sum).
+//
+// SWIGLU (weights a and b, the gate and up rows): the output is
+// silu(gate)*up, and p.stats, unless zero, receives token t's absolute
+// maximum in slot g%64 of its 64 (float bits at p.stats+64t+slot) by an
+// atomic maximum. Otherwise a nonzero p.stats holds such maxima, which the
+// first workgroup clears for the next use.
+#ifndef TOKENS
+#define TOKENS 8
+#endif
+#define KSPLIT 16
+layout(local_size_x=32*KSPLIT) in;
+layout(constant_id=1) const uint packed=0;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(binding=0,std430) restrict readonly buffer Words { uint words[]; };
+// Weight tensors start 16-word aligned.
+layout(binding=0,std430) restrict readonly buffer Quads { uvec4 quads[]; };
+layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,tables,rows,stats,stats_stride,tokens; } p;
+#ifdef SWIGLU
+#define MATS 2
+#else
+#define MATS 1
+#endif
+#if TOKENS == 1
+#define PACKED false
+#define ROWS_USED 1
+#else
+#define PACKED (packed!=0)
+#define ROWS_USED p.tokens
+#endif
+shared float part[KSPLIT*32*MATS*TOKENS];
+
+void main() {
+    uint lane=gl_SubgroupInvocationID, wave=gl_SubgroupID, blocks=p.cols/32, groups=blocks/8;
+    uint row=gl_WorkGroupID.x*32+lane, strip=row/16*(blocks*66), strip_row=row%16;
+    uint at[MATS];
+    at[0]=p.a+strip;
+#ifdef SWIGLU
+    at[1]=p.b+strip;
+#endif
+    float acc[MATS][TOKENS];
+    [[unroll]] for(uint m=0;m<MATS;m++) [[unroll]] for(uint t=0;t<TOKENS;t++) acc[m][t]=0;
+    for(uint g=wave;g<groups;g+=KSPLIT) {
+        uvec4 q[MATS][8];
+        uint factors[MATS];
+        [[unroll]] for(uint m=0;m<MATS;m++) {
+            [[unroll]] for(uint b=0;b<8;b++) q[m][b]=quads[at[m]/4+(8*g+b)*16+strip_row];
+            factors[m]=words[at[m]+blocks*64+16*g+strip_row];
+        }
+        int sums[MATS][TOKENS], total[TOKENS];
+        [[unroll]] for(uint t=0;t<TOKENS;t++) {
+            total[t]=0;
+            [[unroll]] for(uint m=0;m<MATS;m++) sums[m][t]=0;
+        }
+        uint group_at=p.qx+g*72*TOKENS;
+        if(PACKED) [[unroll]] for(uint t=0;t<TOKENS;t++) [[unroll]] for(uint b=0;b<8;b++) total[t]+=int(words[group_at+64*TOKENS+8*t+b]);
+        [[unroll]] for(uint b=0;b<8;b++) {
+            uvec4 low[MATS], high[MATS];
+            [[unroll]] for(uint m=0;m<MATS;m++) { low[m]=q[m][b]&0x0f0f0f0fu; high[m]=(q[m][b]>>4)&0x0f0f0f0fu; }
+            [[unroll]] for(uint t=0;t<TOKENS;t++) {
+                int x[8];
+                uint block=p.qx+(t*blocks+8*g+b)*10;
+                [[unroll]] for(uint j=0;j<8;j++) x[j]=int(words[PACKED ? group_at+(8*b+4*(j/4))*TOKENS+4*t+j%4 : block+1+j]);
+                if(!PACKED) total[t]+=int(words[block+9]);
+                [[unroll]] for(uint m=0;m<MATS;m++) [[unroll]] for(uint j=0;j<4;j++) {
+                    // Saturation cannot occur; the accumulating form is one instruction.
+                    sums[m][t]=dotPacked4x8AccSatEXT(int(low[m][j]),x[2*j],sums[m][t]);
+                    sums[m][t]=dotPacked4x8AccSatEXT(int(high[m][j]),x[2*j+1],sums[m][t]);
+                }
+            }
+        }
+        [[unroll]] for(uint m=0;m<MATS;m++) {
+            vec2 f=unpackHalf2x16(factors[m]);
+            [[unroll]] for(uint t=0;t<TOKENS;t++) acc[m][t]=fma(f.x,float(sums[m][t]),fma(f.y,float(total[t]),acc[m][t]));
+        }
+    }
+    [[unroll]] for(uint m=0;m<MATS;m++) [[unroll]] for(uint t=0;t<TOKENS;t++) part[((m*TOKENS+t)*KSPLIT+wave)*32+lane]=acc[m][t];
+    barrier();
+#ifndef SWIGLU
+    if(p.stats!=0 && gl_WorkGroupID.x==0 && wave==KSPLIT-1) for(uint i=lane;i<64*ROWS_USED;i+=32) w[p.stats+i]=0;
+#endif
+    // Wave t adds up and writes token t.
+    if(wave>=TOKENS || wave>=ROWS_USED) return;
+    uint t=wave;
+    precise float value[MATS];
+    float scale=uintBitsToFloat(words[PACKED ? p.qx+groups*72*TOKENS+t : p.qx+t*blocks*10]);
+    [[unroll]] for(uint m=0;m<MATS;m++) {
+        precise float sum=0;
+        [[unroll]] for(uint u=0;u<KSPLIT;u++) sum+=part[((m*TOKENS+t)*KSPLIT+u)*32+lane];
+        value[m]=sum*scale;
+    }
+#ifdef SWIGLU
+    precise float v=value[0]/(1.0+exp(-value[0]))*value[1];
+    if(p.stats!=0) {
+        float peak=subgroupMax(abs(v));
+        if(lane==0) atomicMax(w[p.stats+64*t+gl_WorkGroupID.x%64],floatBitsToUint(peak));
+    }
+#else
+    precise float v=value[0];
+#endif
+    if(p.residual!=0) v+=uintBitsToFloat(w[p.residual+t*p.rows+row]);
+    w[p.outvec+t*p.rows+row]=floatBitsToUint(v);
+}

@@ -127,10 +127,12 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
           shader = File.binread(path)
           Compute.check(Compute.add_kernel(ctx, shader, shader.bytesize))
         end
-        shader = File.binread(shader_path('tile_matvec'))
+        projections = Hash.new { |codes, name| codes[name] = File.binread(shader_path(name)) }
         @variants.each do |formats,id|
           set_masks&.call(id)
-          Compute.check(Compute.public_send(variant_loader('tile_matvec'),ctx,shader,shader.bytesize,2,formats.pack('L2')))
+          name = projection_shader(*formats)
+          shader = projections[name]
+          Compute.check(Compute.public_send(variant_loader(name),ctx,shader,shader.bytesize,2,formats.pack('L2')))
         end
         unless @prompt_kernels.empty?
           binaries = {}
@@ -343,6 +345,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         [reserve((bytes + 3) / 4), t, expand]
       end
     end
+
+    # The decode kernel for a projection's weight formats.
+    def projection_shader(_first, _second) = 'tile_matvec'
 
     def projection_layout(cols, rows, first, second)
       [@variants[[first,second]] ||= KERNELS.size + @variants.size, rows/4]
