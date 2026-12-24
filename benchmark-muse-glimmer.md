@@ -203,6 +203,13 @@ Plain decoding gains 3% from polling (48.4 to 49.9 tokens/s). Prompt batches sti
 
 What full attention at 59,000 positions still costs an eight-row verification is 1.54 ms over the 13 layers, about 0.8 of it matrix instructions at the power-limited clock. Loading their operands from shared memory adds about 0.4: in wave32, ACO loads each row of a tile in two lanes, 1 KiB per tile.
 
+Since then prompt batches also divide the waves of full attention: four score two query heads each, and four sum the values of two each, one step behind. Every tile loaded from shared memory then feeds two products instead of one. The output is bit-identical. At 59,000 positions a layer takes 7.95 ms for a prompt batch instead of 9.05, and the frozen Python prompt prefills at 1,374 tokens/s instead of 1,343 (two alternating runs each). With Mesa 26.2.4 the layer takes 8.07 ms instead of 8.19. Two details mattered:
+
+- ACO copies a query operand at its first use and keeps the copy, so operands used again much later are held twice. Using each for both key tiles in a row freed about 100 registers.
+- All waves pass the same barriers. Two separate loops, one per role, were 2.5% faster (7.75 ms), but Vulkan does not define barriers that threads reach at different places in the code.
+
+Eight-row verifications gain nothing from this (21.91 ms either way) and keep their kernel.
+
 Tried without gain:
 
 - Full attention: two staging buffers, so that a step needs one barrier; 36 or 72 splits instead of 48; operands loaded one to four tiles ahead.
@@ -387,7 +394,6 @@ With the strips, the 128-row tile is still the slower there (1,234, 1,288 and 1,
 - A two-way K split for `ffn_down` and `attn_output` (about 7 ms per batch).
 - Dequantizing full-attention K/V to FP16 once per batch, so that the kernel copies instead (about 2–3 ms per batch).
 - The per-token norm and quantization passes (about 25 ms per batch).
-- Attention operand reuse, which needs registers the kernel does not have at six waves per SIMD.
 
 ## Read rates on the RX 7900 XTX
 

@@ -25,6 +25,11 @@
 // FULL_CACHE builds the variant for 4-bit full caches; the default build
 // reads sliding-window rings. Separate builds keep the ring variant's
 // registers within six waves per SIMD.
+// ROLES (prompt batches over a full cache) divides the waves instead: four
+// score two query heads each and four sum the values of two each, a step
+// behind them, so that every tile loaded from shared memory feeds two
+// products. One wave cannot do both for two heads: the queries and the
+// accumulators alone would take 256 registers.
 #ifndef WAVES
 #define WAVES 8
 #endif
@@ -50,7 +55,15 @@ layout(push_constant) uniform Params { uint q,k,v,partial,pos,heads,kvheads,spli
 #define KEY_STRIDE ((DIM+8)/2)
 #define VALUE_STRIDE ((KEYS+8)/2)
 #define VALUES (KEYS*KEY_STRIDE)
-#if defined(REGISTER_QUERIES) && defined(FULL_CACHE)
+#ifdef ROLES
+// The keys of a step; the values, weights (P^T: [head][tile][token][key]) and
+// factors of two, as the summing waves use those of the step before.
+#define VALUE_WORDS (DIM*VALUE_STRIDE)
+#define WEIGHTS (VALUES+2*VALUE_WORDS)
+#define WEIGHT_WORDS (WAVES*2*16*8)
+#define FACTORS (WEIGHTS+2*WEIGHT_WORDS)
+shared uint staged[FACTORS+2*WAVES*16];
+#elif defined(REGISTER_QUERIES) && defined(FULL_CACHE)
 // All waves' queries at once, sixteen columns each.
 #define STAGED_QUERIES
 shared uint staged[WAVES*16*DIM/2];
@@ -86,7 +99,7 @@ void fetch(uint slot0,uint kvhead,out uint raw[5]) {
 }
 // K's threads write sixteen words. V^T holds each channel's pair of keys as
 // one word: the pair's two threads swap halves and write sixteen channels each.
-void stage(uint raw[5]) {
+void stage(uint raw[5],uint values_at) {
     uint b=gl_LocalInvocationIndex%128;
     vec2 factors=unpackHalf2x16(raw[0]);
     f16vec2 x[16];
@@ -99,7 +112,7 @@ void stage(uint raw[5]) {
         uint at=(b/4)*KEY_STRIDE+(b%4)*16;
         [[unroll]] for(uint j=0;j<16;j++) staged[at+j]=packFloat2x16(x[j]);
     } else {
-        uint second=b%2, at=VALUES+(((b/2)%4)*32+16*second)*VALUE_STRIDE+b/8;
+        uint second=b%2, at=values_at+(((b/2)%4)*32+16*second)*VALUE_STRIDE+b/8;
         [[unroll]] for(uint j=0;j<8;j++) {
             uint low=packFloat2x16(x[j]), high=packFloat2x16(x[8+j]);
             uint own=second==0 ? low : high, other=subgroupShuffleXor(second==0 ? high : low,1);
@@ -181,6 +194,114 @@ void main() {
     }
     barrier();
 
+#ifdef ROLES
+    // Each wave stages one head's queries, sixteen tokens each.
+    uint half_row=lane/16, first_head=2*(wave%4);
+    {
+        uint dst=wave*16*DIM/2, pairs[32];
+        [[unroll]] for(uint k=0;k<32;k++) {
+            uint i=lane+32*k, token=min(token0+i/(DIM/2),p.batch-1);
+            uint at=p.q+(token*p.heads+gl_WorkGroupID.z*WAVES+wave)*DIM+2*(i%(DIM/2));
+            pairs[k]=packFloat2x16(f16vec2(uintBitsToFloat(w[at]),uintBitsToFloat(w[at+1])));
+        }
+        [[unroll]] for(uint k=0;k<32;k++) staged[dst+lane+32*k]=pairs[k];
+        barrier();
+    }
+    uint token_pos=w[p.pos+min(token0+column,p.batch-1)];
+    float scale=inversesqrt(float(DIM)), poison=expected ? 0.0 : uintBitsToFloat(0x7fc00000u);
+    uint stride=p.heads*p.splits*(DIM+2), row=p.partial+(token0+column-p.first)*stride;
+    uint chunks=(end-begin+KEYS-1)/KEYS;
+    uint codes[5];
+    fetch(begin,kvhead,codes);
+    // Step n scores chunk n and sums chunk n-1. All waves pass the same
+    // barriers. `held` is a wave's large state in either role, in the same
+    // registers: the queries (sixteen B operands) or the accumulators.
+    bool scores=wave<4;
+    float held[16][8];
+    if(scores) {
+        [[unroll]] for(uint q=0;q<16;q++) {
+            MAT(float16_t,gl_MatrixUseB) query;
+            coopMatLoad(query,staged,(first_head+q/8)*16*DIM/2+8*(q%8),DIM/2,gl_CooperativeMatrixLayoutColumnMajor);
+            [[unroll]] for(uint i=0;i<8;i++) held[q][i]=uintBitsToFloat(packFloat2x16(f16vec2(query[2*i],query[2*i+1])));
+        }
+    } else {
+        [[unroll]] for(uint q=0;q<16;q++) [[unroll]] for(uint i=0;i<8;i++) held[q][i]=0;
+    }
+    float mx[2]={-1.0/0.0,-1.0/0.0}, sum[2]={0.0,0.0};
+    for(uint step=0;step<=chunks;step++) {
+        uint buf=step%2, before=1-buf, chunk=begin+step*KEYS;
+        barrier();
+        if(step<chunks) { stage(codes,VALUES+buf*VALUE_WORDS); fetch(chunk+KEYS,kvhead,codes); }
+        barrier();
+        if(scores) {
+            if(step==chunks) continue;
+            MAT(float,gl_MatrixUseAccumulator) s[4];
+            [[unroll]] for(uint n=0;n<4;n++) s[n]=MAT(float,gl_MatrixUseAccumulator)(0.0);
+            // Both tiles of a query operand in a row: ACO copies the operand at
+            // its first use and keeps the copy, and all of them do not fit.
+            [[unroll]] for(uint d=0;d<8;d++) {
+                MAT(float16_t,gl_MatrixUseB) query[2];
+                [[unroll]] for(uint n=0;n<2;n++) [[unroll]] for(uint i=0;i<8;i++) {
+                    f16vec2 two=unpackFloat2x16(floatBitsToUint(held[8*n+d][i]));
+                    query[n][2*i]=two.x;
+                    query[n][2*i+1]=two.y;
+                }
+                [[unroll]] for(uint t=0;t<2;t++) {
+                    MAT(float16_t,gl_MatrixUseA) a;
+                    coopMatLoad(a,staged,16*t*KEY_STRIDE+8*d,KEY_STRIDE,gl_CooperativeMatrixLayoutRowMajor);
+                    [[unroll]] for(uint n=0;n<2;n++) s[2*n+t]=coopMatMulAdd(a,query[n],s[2*n+t]);
+                }
+            }
+            bool whole=chunk+KEYS-1<=last_slot && chunk+KEYS-1<=bottom;
+            [[unroll]] for(uint n=0;n<2;n++) {
+                float x[16], local=-1.0/0.0;
+                [[unroll]] for(uint i=0;i<16;i++) x[i]=s[2*n+i/8][i%8]*scale;
+                [[branch]] if(!whole) [[unroll]] for(uint i=0;i<16;i++) if(!visible(chunk+2*i+half_row,token_pos)) x[i]=-1.0/0.0;
+                [[unroll]] for(uint i=0;i<16;i++) local=max(local,x[i]);
+                float next=max(mx[n],max(local,subgroupShuffleXor(local,16)));
+                float factor=mx[n]==-1.0/0.0 ? 0.0 : exp(mx[n]-next);
+                float total=0, top_score=next==-1.0/0.0 ? 0.0 : next;
+                [[unroll]] for(uint i=0;i<16;i++) { x[i]=exp(x[i]-top_score); total+=x[i]; }
+                // The lane of the even keys writes tile 0's column, its partner tile 1's.
+                uint at=WEIGHTS+buf*WEIGHT_WORDS+(((first_head+n)*2+half_row)*16+column)*8;
+                [[unroll]] for(uint i=0;i<8;i++) {
+                    float own=half_row==0 ? x[i] : x[8+i], other=subgroupShuffleXor(half_row==0 ? x[8+i] : x[i],16);
+                    staged[at+i]=packFloat2x16(half_row==0 ? f16vec2(own,other) : f16vec2(other,own));
+                }
+                if(half_row==0) staged[FACTORS+(buf*WAVES+first_head+n)*16+column]=floatBitsToUint(factor);
+                sum[n]=sum[n]*factor+total+subgroupShuffleXor(total,16);
+                mx[n]=next;
+            }
+        } else {
+            if(step==0) continue;
+            MAT(float16_t,gl_MatrixUseB) weights[4];
+            [[unroll]] for(uint n=0;n<2;n++) {
+                float factor=uintBitsToFloat(staged[FACTORS+(before*WAVES+first_head+n)*16+column]);
+                if(!subgroupAll(factor==1.0)) [[unroll]] for(uint d=0;d<8;d++) [[unroll]] for(uint i=0;i<8;i++) held[8*n+d][i]*=factor;
+                [[unroll]] for(uint t=0;t<2;t++) coopMatLoad(weights[2*n+t],staged,WEIGHTS+before*WEIGHT_WORDS+((first_head+n)*2+t)*16*8,8,gl_CooperativeMatrixLayoutColumnMajor);
+            }
+            [[unroll]] for(uint d=0;d<8;d++) {
+                MAT(float,gl_MatrixUseAccumulator) acc[2];
+                [[unroll]] for(uint n=0;n<2;n++) [[unroll]] for(uint i=0;i<8;i++) acc[n][i]=held[8*n+d][i];
+                [[unroll]] for(uint t=0;t<2;t++) {
+                    MAT(float16_t,gl_MatrixUseA) a;
+                    coopMatLoad(a,staged,VALUES+before*VALUE_WORDS+16*d*VALUE_STRIDE+8*t,VALUE_STRIDE,gl_CooperativeMatrixLayoutRowMajor);
+                    [[unroll]] for(uint n=0;n<2;n++) acc[n]=coopMatMulAdd(a,weights[2*n+t],acc[n]);
+                }
+                [[unroll]] for(uint n=0;n<2;n++) [[unroll]] for(uint i=0;i<8;i++) held[8*n+d][i]=acc[n][i];
+            }
+        }
+    }
+    [[unroll]] for(uint n=0;n<2;n++) {
+        uint head=gl_WorkGroupID.z*WAVES+first_head+n, dst=row+(head*p.splits+split)*(DIM+2);
+        if(!scores) {
+            [[unroll]] for(uint d=0;d<8;d++) [[unroll]] for(uint i=0;i<8;i++) values[dst+16*d+2*i+half_row]=held[8*n+d][i]+poison;
+        } else if(half_row==0) {
+            values[dst+DIM]=mx[n]+poison;
+            values[dst+DIM+1]=sum[n]+poison;
+        }
+    }
+#else
     MAT(float16_t,gl_MatrixUseB) query[8];
 #ifdef STAGED_QUERIES
     // Short batches over a full cache: queries built in registers stay there
@@ -264,7 +385,7 @@ void main() {
         }
         barrier();
 #ifdef FULL_CACHE
-        stage(codes);
+        stage(codes,VALUES);
         fetch(chunk+KEYS,kvhead,codes);
 #else
         copy_ring(chunk,kvhead);
@@ -310,19 +431,11 @@ void main() {
             float f=exp(s[t][i]-top_score);
             total+=f;
             float other=subgroupShuffleXor(f,16);
-#if defined(FULL_CACHE) && !defined(REGISTER_QUERIES)
-            // Prompt batches over a full cache: inserting pairs, as below,
-            // fits a sixth wave per SIMD and is faster alone, but a prompt of
-            // 20,000 tokens prefilled 3% slower with it.
-            pt[t][2*i+half_row]=float16_t(f);
-            pt[t][2*i+1-half_row]=float16_t(other);
-#else
             // Elements 2i and 2i+1 share a register: insert them as a pair,
             // or ACO keeps sixteen more registers live, too many for six waves.
             f16vec2 two=unpackFloat2x16(packFloat2x16(f16vec2(half_row==0 ? f : other,half_row==0 ? other : f)));
             pt[t][2*i]=two.x;
             pt[t][2*i+1]=two.y;
-#endif
         }
         sum=sum*factor+total+subgroupShuffleXor(total,16);
         mx=next;
@@ -347,4 +460,5 @@ void main() {
         values[dst+DIM]=mx+poison;
         values[dst+DIM+1]=sum+poison;
     }
+#endif
 }

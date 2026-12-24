@@ -84,8 +84,9 @@ build/muse_prompt_attention4_short.spv: shaders/muse_prompt_attention.comp $(REL
 	glslc --target-env=vulkan1.3 -DREGISTER_QUERIES -DWAVES=4 -O $< -o $@.strict
 	$(RUBY) $(RELAX) $@.strict $@
 
-build/muse_prompt_attention_full.spv: shaders/muse_prompt_attention.comp | build
-	glslc --target-env=vulkan1.3 -DFULL_CACHE -O $< -o $@
+build/muse_prompt_attention_full.spv: shaders/muse_prompt_attention.comp $(RELAX) | build
+	glslc --target-env=vulkan1.3 -DROLES -DFULL_CACHE -O $< -o $@.strict
+	$(RUBY) $(RELAX) $@.strict $@
 
 build/muse_prompt_attention_full_short.spv: shaders/muse_prompt_attention.comp $(RELAX) | build
 	glslc --target-env=vulkan1.3 -DREGISTER_QUERIES -DFULL_CACHE -O $< -o $@.strict

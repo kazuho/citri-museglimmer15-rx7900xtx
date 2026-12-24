@@ -284,8 +284,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # 1,171 on 26.2.4).
     def self.matrix_rows = @matrix_rows ||= cu_mode? ? 64 : 128
 
-    # Whether prompt batches of more than 16 tokens build their attention
-    # queries in registers too (the _short kernels, REGISTER_QUERIES), as #2
+    # Whether prompt batches of more than 16 tokens build their sliding-window
+    # attention queries in registers too (the _short kernels, REGISTER_QUERIES), as #2
     # does: in CU mode, prefill was 2.0% faster with them, and before 25.3,
     # 1.1% slower (Mesa 26.2.4 and 25.2.8 on an RX 7900 XTX).
     def self.register_queries? = cu_mode?
@@ -551,7 +551,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         kernel = ring.zero? ? 'muse_prompt_attention_full' : prompt_attention_kernel
         # Short batches build the queries in registers.
         # The drafter's 4-wave kernels keep #2's measured scope (8 waves).
-        short = @batch <= 16 || (MuseGlimmer.register_queries? && prompt_attention_waves == 8)
+        # Prompt batches over a full cache use one kernel with every driver.
+        short = @batch <= 16 || (MuseGlimmer.register_queries? && prompt_attention_waves == 8 && !ring.zero?)
         kernel = prompt_kernel(short ? "#{kernel}_short" : kernel, [0, 0])
         collect = merge.dup
         collect[1], collect[6], collect[7] = partial, tiles, split
