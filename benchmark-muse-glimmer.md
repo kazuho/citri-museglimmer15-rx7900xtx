@@ -16,7 +16,7 @@ Build with `rake`, and `rake diagnostics` for the benchmark tools. The pinned ll
 `bin/citri-bench` times one completion through the engine that the server runs. It uses the installed `citri` gem, or a checkout of the core with `RUBYLIB=../citri/lib`.
 
 - Plain text on stdin becomes one user turn in the chat template's format. `--reasoning low|medium|high|xhigh` sets the reasoning strength (8, 32, 256 or 512; default xhigh). Temperature, top-p and top-k default to the GGUF's (1.0, 0.95 and 64).
-- `--draft` decodes with DFlash2 at width 8 and a 0.35 confidence cutoff, greedy or sampled.
+- `--draft` decodes with DFlash2, greedy or sampled: up to seven drafted tokens a round with a 0.35 confidence cutoff, or fifteen when the first seven are likely to pass (see "Long rounds").
 - The server renders chats as the GGUF chat template does (checked byte for byte against jinja2 on the template): the system message with the reasoning strength, tool definitions and recipients. Messages the model sends to `self` become `reasoning_content`, those to `commentary` and `user` become `content`, and messages to a tool are parsed as `<atem:function_calls>` into `tool_calls`. A request sets `reasoning_effort`, also through `chat_template_kwargs`; `enable_thinking` is ignored, as the template ignores it.
 - Sessions stay in the prompt cache as on main. A checkpoint holds the sliding-window rings of the target and the drafter's K/V rings; full-attention K/V stay on the GPU by position.
 - With `--mmproj`, an image part becomes its embeddings between `<|image_start|>` and `<|image_end|>`, as llama.cpp's mtmd places Muse Glimmer images, at consecutive positions.
@@ -24,12 +24,18 @@ Build with `rake`, and `rake diagnostics` for the benchmark tools. The pinned ll
 
 ## Strata's frozen prompts
 
-The README's figures, with the kernels of `b0b6620`: each fresh process received one of Strata's frozen 65,024-token trial-zero prompts (see "Reproduce the IQ3_XXS results" in the Qwen4/RX7900XTX engine's benchmark.md) (English and code, 59,253 and 59,256 tokens with Muse Glimmer's tokenizer) as one user turn at reasoning strength 8, the lowest Muse Glimmer has (main's Qwen4 runs use reasoning off), in the default 262,144-token window, and generated 256 tokens greedily. Prefill is the prompt evaluation; decode excludes the first token. All four runs returned the three secret codes. `bin/citri-bench` runs the server's engine without its prompt cache (`--cache-size 0`); with the default cache, prefill also saves checkpoints for later turns and reads 2 to 3% lower (Python 1,259.6 tokens/s, and 1,245.0 with DFlash2).
+The README's figures: each fresh process read one of Strata's frozen 65,024-token trial-zero prompts (English and code, 59,253 and 59,256 tokens with Muse Glimmer's tokenizer) once, as one user turn at reasoning strength 8, the lowest Muse Glimmer has, in the default 262,144-token window. It then generated 256 tokens from there at temperature 1 (with the GGUF's top-p 0.95 and top-k 64) for each of several seeds: 20 with DFlash2 and 3 without. Prefill is the prompt evaluation; decode excludes the first token, and is the mean of the runs' rates with their standard deviation. Every run found the prompt's three secret codes.
 
 | Workload | Prefill | Decode | Prefill (DFlash2) | Decode (DFlash2) | Tokens per round |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| English | 1,289.7 | 42.43 | 1,280.5 | 103.13 | 3.27 |
-| Python | 1,292.7 | 42.47 | 1,281.7 | 142.65 | 4.55 |
+| English | 1,331 | 48.01 ± 0.07 | 1,318 | 124.6 ± 10.6 | 3.44 |
+| Python | 1,342 | 48.04 ± 0.01 | 1,322 | 144.8 ± 12.8 | 4.10 |
+
+DFlash2's rate depends on how predictable the text is: single runs ranged from 122 to 172 tokens/s on Python. The mean of 20 has a standard error of about 2%. To judge a smaller change, compare the drafting rules on the same rounds.
+
+Earlier versions of this table gave one greedy run each, 142.65 on Python for release 0.3.4. That release measures 118.7 ± 9.9 here, so this table's 144.8 is a gain of 22%. The steps, on Python and English: 129.3 and 108.5 with long rounds (`4520f90`), 133.8 and 109.4 with the attention of `3024677`, 142.2 and 116.2 with weights stored in 132-word tiles (the same rounds as `3024677`), and 144.8 and 124.6 with the row strips of `89e5766`, which replaced those tiles. The strips round differently, so their runs drew other texts: a round takes 28.3 and 27.6 ms, from 29.8 and 29.3 (5 and 6% less), and the rest of the difference is the texts'. Over ten variations of the prompt's last words, 0.3.4 decoded greedily at 128.0 ± 9.4 (118 to 142, the unchanged prompt being the fastest) and at 121.0 ± 10.7 at temperature 1.
+
+`bin/citri-bench` runs the server's engine with one checkpoint, at the prompt's end; the server saves others for later turns, and its prefill reads 2 to 3% lower.
 
 The prompts are in `benchmarks/strata/`, under Strata's MIT license. `bin/citri-bench` formats them with a fixed date in the system message, so they are the same every day. To reproduce:
 
@@ -39,6 +45,8 @@ for prompt in english python; do
     bin/citri-bench dflash --prompt $prompt --label $prompt-dflash
 done
 ```
+
+`--temperature 0` runs once, greedily, for comparing outputs (`--expect`).
 
 ## The server
 
@@ -60,6 +68,91 @@ The six prompts are three short questions, each in Muse Glimmer's chat format at
 | prose-low | 68.1 | 79.9 | 86.4 | 76.5 | 83.1 | 2.21 |
 
 Since `a101f21` verification computes each projection as decode does, so the greedy texts diverge from earlier runs' at near-ties and the tokens per round change with them (math-high 6.22 to 5.53, prose-low 2.80 to 2.21); the time per round is the comparable figure.
+
+### Long rounds
+
+The drafter forecasts blocks of sixteen tokens, so a round could verify up to fifteen of its proposals. Eight rows (the last committed token and seven proposals) verify on `muse_verify_rows` in little more time than one; nine or more run as sixteen rows on `muse_verify_int8`'s matrix products:
+
+| Rows | Mesa 25.2.8 | Mesa 26.2.4 |
+| ---: | ---: | ---: |
+| 1 | 22.02 ms | 21.99 ms |
+| 8 | 24.24 ms | 23.91 ms |
+| 16, at `99cd6d1` | 27.85 ms | 28.87 ms |
+| 16, at `4520f90` | 26.33 ms | |
+
+A proposal counts only if all before it pass too, and the product of their confidences estimates that chance. A round proposes tokens until the product falls below 0.1 (`DFlash2::MIN_SURVIVAL`). After seven, it goes on only if it is at least 0.5 (`DFlash2::LONG_SURVIVAL`): it then scores the block's other eight proposals in a second run of the drafter's output head, and verifies all fifteen, as sixteen rows cost the same however many hold proposals. In logged rounds at temperature 1, those below about 0.45 gained at most 0.2 tokens from more proposals, and those above it 1.2 to 4.1. The choice precedes the eighth draw, so that sampled output keeps the target's distribution.
+
+The gain below compares the same rounds with stopping each at seven proposals (their accepted tokens up to seven, in the time of an eight-row round), at temperature 1 over four seeds of 400 tokens:
+
+| Prompt | Long rounds | Mesa 25.2.8 | Mesa 26.2.4 |
+| --- | ---: | ---: | ---: |
+| JSON | 77% | +28.7% | +25.0% |
+| math | 36% | +16.0% | +13.8% |
+| code | 15% | +6.0% | +3.0% |
+| prose | 1% | +1.8% | +0.3% |
+
+At `4520f90`, on Strata's prompts with `bin/citri-bench` (20 seeds), up to sixteen rows against at most eight:
+
+| Prompt | At most 8 rows | Up to 16 rows | |
+| --- | ---: | ---: | ---: |
+| Python | 118.1 ± 10.8 | 129.3 ± 12.1 | +9.5% |
+| English | 103.2 ± 7.6 | 108.5 ± 8.4 | +5.1% |
+
+The comparison on the same rounds had given 13.5% and 9.3%, so it overstates the gain, and the table above probably does too. Thresholds from 0.3 to 0.6 were within about 1% of the best on both, and on JSON, math and code.
+
+Quantizations that `muse_verify_int8` cannot read (all but Q4_K with one scale per super-block) keep seven proposals. The tables in the sections below predate long rounds and use width 8.
+
+### Weight layout
+
+Q4_K holds a scale and a minimum for each of a super-block's eight blocks, 16 bytes per 256 weights. In Muse Glimmer's INT4 files, and in unsloth's Q4_K_M drafter, the eight are equal, and the kernels need only two FP16 products. Computing those at load takes 132 words per 1,024 weights instead of 144, with the same results and 1.3 GiB less VRAM. A first version kept the tiles of 32 blocks ("132-word tiles" below); the engine, since `89e5766`, stores sixteen rows side by side at the same size (`citri_row_strips`; below). Q4_K that cannot be recoded runs from GGUF-sized tiles, with `--disable-recode`. Verification:
+
+| Context | 8 rows, `4520f90` | 132-word tiles | `89e5766` | 16 rows, `4520f90` | 132-word tiles | `89e5766` |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2,365 | 24.3 ms | 22.5 ms | 21.1 ms | 26.4 ms | 24.8 ms | 23.4 ms |
+| 20,000 | 25.1 ms | 23.1 ms | 21.6 ms | 27.8 ms | 25.8 ms | 24.5 ms |
+| 66,229 | 27.3 ms | 24.3 ms | 22.8 ms | 31.9 ms | 28.3 ms | 27.0 ms |
+
+`3024677` accounts for 1.2 and 2.0 ms at 66,229. Full-context attention for short batches had needed 305 VGPRs, which spilled and left room for two workgroups per WGP instead of three, and its 32 splits were too few to fill the card.
+
+### The sixteen-row kernel
+
+Measured with the compact tiles, before the strips: `muse_verify_int8` is above its floor. On `ffn_down` (75 MB) it takes 0.115 ms. Loading the weights in whole cache lines takes 0.093 ms, and with the sixteen matrix products of each 4,096 weights and 16 tokens added, on operands already in registers, still 0.092: the arithmetic hides behind the loads. What does not is bringing the weights into the operands' shape (sixteen rows by sixteen columns): a 128-byte line of the compact tiles holds codes of one row only, spread over 1,024 columns.
+
+- The card runs at its 327 W limit even with one row (2.83 GHz; eight rows 2.39, sixteen 2.50), so the clock does not explain the difference between them.
+- `v_dot4_i32_iu8` issues every other cycle on RDNA3 (1.53 G/s per SIMD, against 2.88 for `v_xad_u32`): the vector units reach about 75 T int8 ops/s, the matrix instructions 135. Sixteen rows need 50 to keep up with memory.
+- `4520f90` builds the A operand from whole words with `unpack8`. Byte by byte, ACO spent 17 `v_perm` on each 16x16 tile to rebuild registers that already held the bytes in order.
+- Shaders that use cooperative matrices are compiled for the Vulkan memory model, in which glslc marks every access to shared memory MakePointerAvailable or MakePointerVisible, and ACO then waits after each store. GLSL cannot turn this off. Removing the two flags from OpLoad, OpStore and OpCooperativeMatrixLoadKHR in the SPIR-V (NonPrivatePointer stays), and adding MakeAvailable and MakeVisible (0x6000) to the barriers' semantics instead, took sixteen rows from 26.3 to 25.7 ms with the same output, and `muse_matrix_int8` about 1% (near the noise). The build does not do this yet.
+
+Slower on `ffn_down`: vector dot products with decode's access pattern (0.130 to 0.146 ms); whole-line loads staged in shared memory as int8 (0.129 to 0.150) or as raw 4-bit words (0.167 to 0.193), up to five chunks ahead; `muse_matrix_int8`'s shape for 16 tokens (0.228); and 2, 4 or 16 waves per tile.
+
+A layout with sixteen rows side by side (each block's 16 bytes for row 0, then row 1, and so on, with the four-byte factors after the strip), so that a lane reads its own row, is in the engine since `89e5766`. It was first tried in kernels alone. The sums over `ffn_down`, gate and up, `attn_q` and `attn_output`, per layer:
+
+| Rows | GGUF-sized tiles | 132-word tiles | Sixteen rows side by side |
+| ---: | ---: | ---: | ---: |
+| 1 | 0.341 ms | 0.286 ms | 0.285 ms |
+| 8 | 0.370 ms | 0.345 ms | 0.331 ms |
+| 16 | 0.390 ms | 0.370 ms | 0.355 ms |
+
+For one row it needs no sum across lanes, but both layouts are at the time of their loads alone. For eight, each lane sums its row for every token against activations in scalar registers (16 waves a workgroup), without staging. Prefill's kernel was tried on it too, for 512 tokens (`ffn_down`, gate and up, `attn_q` and `attn_output`, per layer; means and standard errors of four alternating runs, output bit-identical):
+
+| Prefill kernel | Time |
+| --- | ---: |
+| 132-word tiles | 5.438 ± 0.005 ms |
+| Sixteen rows side by side, weights staged in shared memory as before | 5.336 ± 0.002 ms |
+| Sixteen rows side by side, each lane keeping its own rows in registers (in use) | 5.191 ± 0.004 ms |
+
+`FETCHOPT`, `FETCHFIRST` and `BANKSWIZ` did not help the last one with Mesa 25.2.8; for 26.2.4 see "Mesa versions".
+
+The activations' layout matters too. They were stored token by token, ten words a block; storing all tokens' words for a group of 256 columns together lets a kernel load them in fewer, larger pieces. Also in kernels alone, means and standard errors of six (first two rows) and five alternating runs:
+
+| Weights | Activations | 8 rows | 16 rows |
+| --- | --- | ---: | ---: |
+| 132-word tiles | by token | 0.342 ± 0.002 ms | 0.370 ± 0.003 ms |
+| Sixteen rows side by side (in use) | together (in use) | 0.314 ± 0.004 ms | 0.335 ± 0.004 ms |
+| 132-word tiles | by token | 0.338 ± 0.003 ms | 0.366 ± 0.003 ms |
+| 132-word tiles | together | 0.339 ± 0.002 ms | 0.342 ± 0.001 ms |
+
+In the engine the two together save 1.4 to 1.5 ms of an eight-row verification and 1.3 to 1.4 ms of a sixteen-row one. For eight rows, 0.286 ms is the time without the products.
 
 ### Roofline
 
@@ -215,6 +308,23 @@ Python prefill at 65,536 tokens of context (`bin/citri-bench ordinary --prompt p
 | 26.2.4 | 1,171 | 1,192 | 1,225.3 |
 
 Outputs are identical between the tiles and to the previous kernel on each driver, and decode is unchanged. Even with the faster kernel, prefill is 7–9% slower with Mesa 25.3 and later than with 25.2.8 on this card.
+
+The strips of `89e5766` against the 132-word tiles, both built and run in the Mesa 26.2.4 container (prefill: means of two runs with the 64-row tile; verification at 8 / 16 rows; rounds: Strata's prompts, 20 runs each):
+
+| Mesa 26.2.4 | 132-word tiles | `89e5766` |
+| --- | ---: | ---: |
+| Prefill, 2,362 tokens | 1,243 | 1,316 |
+| Prefill, 20,284 tokens | 1,302 | 1,369 |
+| Prefill, 59,256 tokens | 1,180 | 1,234 |
+| Verification at 2,366 | 22.3 / 24.6 ms | 21.7 / 22.6 ms |
+| Verification at 66,229 | 24.2 / 28.3 ms | 23.6 / 26.2 ms |
+| Round, Python | 29.7 ms | 28.5 ms |
+| Round, English | 29.3 ms | 28.1 ms |
+| DFlash2, Python | 144.0 ± 12.9 | 146.3 ± 12.7 |
+| DFlash2, English | 121.2 ± 9.8 | 126.8 ± 8.3 |
+| Plain decode, Python | 47.7 | 48.4 |
+
+With the strips, the 128-row tile is still the slower there (1,234, 1,288 and 1,165 tokens/s at the three lengths), and so is the 64-row tile without its options (1,313 at 20,284 tokens, from 1,348). `BANKSWIZ` no longer helps measurably (1,357 without it). `muse_rows` is bit-identical across its token counts there too.
 
 ### Next
 
