@@ -458,8 +458,9 @@ int citri_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t len
     if (width) {
         // Match Qwen4VerifierGraph::WIDTH_MODES for the recorded windows.
         static const uint8_t modes[] = {2,16,3,17,18,19,4};
-        if (width[0] < '2' || width[0] > '8' || width[1]) { rc = VK_ERROR_INITIALIZATION_FAILED; goto fail; }
-        c->profile_mode = modes[width[0] - '2'];
+        int wide = !strcmp(width, "16"); // MuseVerifierGraph's mode 20
+        if (!wide && (width[0] < '2' || width[0] > '8' || width[1])) { rc = VK_ERROR_INITIALIZATION_FAILED; goto fail; }
+        c->profile_mode = wide ? 20 : modes[width[0] - '2'];
     }
     c->timestamp_ns = timestamps ? props.limits.timestampPeriod : 0;
     if (timestamps && (profile_decode || getenv("CITRI_PROFILE") || c->profile_mode)) {
