@@ -44,7 +44,10 @@ layout(binding=0,std430) readonly buffer HalfArena { float16_t halves[]; };
 // sees in such a cache; batch: tokens whose keys are in the cache. Rows past
 // the batch repeat its last token, and their partials go unused.
 // noncausal: rows also see later positions (the DFlash2 drafter's block).
-layout(push_constant) uniform Params { uint q,k,v,partial,pos,heads,kvheads,splits,split,ring,window,first,batch,noncausal; } p;
+// seen: 0, or per token the batch's rows it sees, as bits (short batches):
+// a verification's rows may branch, so that a row's cache slot (pos) runs
+// ahead of its position in the text, which is then the word at rope.
+layout(push_constant) uniform Params { uint q,k,v,partial,pos,heads,kvheads,splits,split,ring,window,first,batch,noncausal,rope,seen; } p;
 #define DIM 128
 #define KEYS 32
 #define MAT(T,U) coopmat<T,gl_ScopeSubgroup,16,16,U>
@@ -77,9 +80,15 @@ uint position_of(uint slot) {
     if(p.ring==0) return slot;
     return slot<=last_ring_slot ? slot+wrap_base : slot+wrap_base-p.ring;
 }
+#ifdef REGISTER_QUERIES
+uint batch_base, seen_rows;
+#endif
 bool visible(uint slot,uint pos) {
     if(slot>last_slot) return false;
     uint at=position_of(slot);
+#ifdef REGISTER_QUERIES
+    if(p.seen!=0 && at>=batch_base) return ((seen_rows>>(at-batch_base))&1u)!=0;
+#endif
     if(at>pos) return p.noncausal!=0;
     return p.ring==0 || pos-at<p.window;
 }
@@ -358,6 +367,13 @@ void main() {
 
     // This lane's token, and its half of each 16-key tile.
     uint token_pos=w[p.pos+min(token0+column_token,p.batch-1)], half_row=lane/16;
+#ifdef REGISTER_QUERIES
+    if(p.seen!=0) {
+        batch_base=w[p.pos];
+        token_pos=w[p.rope+min(token0+column_token,p.batch-1)];
+        seen_rows=w[p.seen+min(token0+column_token,p.batch-1)];
+    }
+#endif
     float scale=inversesqrt(float(DIM));
     float mx=-1.0/0.0, sum=0;
     MAT(float,gl_MatrixUseAccumulator) acc[8];

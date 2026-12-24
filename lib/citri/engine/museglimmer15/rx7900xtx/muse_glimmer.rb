@@ -564,7 +564,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         end
         (0...@batch).step(slots) do |first|
           count = [slots, @batch-first].min
-          params = [q, k, v, partial, pos, heads_total, kvheads, tiles, split, ring, window, first, @batch, noncausal? ? 1 : 0]
+          params = [q, k, v, partial, pos, heads_total, kvheads, tiles, split, ring, window, first, @batch, noncausal? ? 1 : 0, *branch_words]
           # Up to eight tokens, a short kernel's wave covers two query heads.
           head_groups = heads_total/prompt_attention_waves/(@batch <= 8 ? 2 : 1)
           @prompt_dispatches << [kernel, params.fill(0, params.size...16).pack('L16'), [tiles, head_groups], (count+15)/16]
@@ -777,6 +777,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       cache
     end
 
+    # The words that give each row of a short batch its position in the text
+    # and the batch's rows it sees, for subclasses whose rows may branch.
+    def branch_words = []
+
     # The residual stream entering a layer, for subclasses that read it.
     def layer_input(h, layer); end
 
@@ -801,7 +805,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @dispatches.last[3] = true
       qrot, krot = [[q, heads, 'q'], [k, kvheads, 'k']].map do |vec, n, name|
         y = alloc(dim * n)
-        record(0, n, 5, vec, weight("attn_#{name}_norm.weight").first, y, dim, dim, rot, @position, @eps, bits(freq))
+        record(0, n, 5, vec, weight("attn_#{name}_norm.weight").first, y, dim, dim, rot, rope_position, @eps, bits(freq))
         y
       end
       @dispatches[-2][3] = true

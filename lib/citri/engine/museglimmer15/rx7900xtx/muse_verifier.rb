@@ -92,9 +92,25 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     def pinned_temporaries = super + [@tap].compact
 
+    # Rows may branch: a row's cache slot is the run's first position plus its
+    # row, its position in the text a word of its own, and it sees the run's
+    # rows whose bits it has set. The words of a run that does not branch say
+    # what the slots do.
+    def rope_position = @rope ||= alloc(1)
+    def seen_rows = @seen ||= alloc(1)
+    def branch_words = @batch <= 16 ? [rope_position, seen_rows] : []
+    def extra_inputs = super + [@rope, @seen].compact.map { |words| [words, 1] }
+    public def branch_inputs = [@rope, @seen]
+
+    def attention(x)
+      seen_rows
+      super
+    end
+
     def relocate_extra_inputs(resolve)
       super
       @tap = resolve.call(@tap) if @tap
+      @rope, @seen = [@rope, @seen].map { |words| words && resolve.call(words) }
     end
 
     # The prefill schedule's own workspace and parameters (words first...last),
@@ -322,11 +338,13 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     # Rows describe the distribution after each input (anchor first). Nine to
     # fifteen inputs run as sixteen rows, which repeat the last position.
-    def verify(ids)
+    # parents: for rows that branch, each row's parent row (nil for the
+    # anchor's); without it each row follows the one before.
+    def verify(ids, parents: nil)
       raise ArgumentError, 'verification widths are 1 to 16' unless ids.size.between?(1, 16)
       @pending = [@position, ids.dup]
       width = ids.size > 8 ? 16 : ids.size
-      rows = forward(ids, width == 1 ? 0 : MuseVerifierGraph::WIDTH_MODES.fetch(width), true, pad: width)
+      rows = forward(ids, width == 1 ? 0 : MuseVerifierGraph::WIDTH_MODES.fetch(width), true, pad: width, parents: parents)
       @position = @pending.first
       rows
     end
@@ -343,6 +361,20 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     private
 
     def plain(ids) = ids.map { |id| id.negative? ? @image_token : id }
+
+    # The rows a run's rows see, as bits; only runs of up to 16 rows read them.
+    def chain_words(count, pad)
+      count > 16 ? "\0"*(pad*4) : (0...pad).map { |i| (2 << [i, count-1].min)-1 }.pack('L<*')
+    end
+
+    # Each row's position in the text and the rows it sees, from its parent.
+    def branch_words(count, pad, parents)
+      return unless parents
+      raise ArgumentError, 'a parent precedes its row' unless parents.size == count && parents.first.nil? && parents.each_with_index.all? { |up, i| i.zero? || up&.between?(0, i-1) }
+      depths, seen = [], []
+      parents.each_with_index { |up, i| depths << (up ? depths[up]+1 : 0); seen << (1 << i | (up ? seen[up] : 0)) }
+      [depths.map { |d| @position+d }, seen].map { |words| (words+[words.last]*(pad-count)).pack('L<*') }
+    end
 
     def ring_copy(position, count, to_ring)
       raise RangeError, 'more positions than the ring holds' if count > @ring
@@ -361,7 +393,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       end
     end
 
-    def forward(ids, mode, head, pad: ids.size)
+    def forward(ids, mode, head, pad: ids.size, parents: nil)
       graph, _, arena = @active.first
       images = ids if ids.any?(&:negative?)
       ids = plain(ids) if images
@@ -374,6 +406,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         arena[(graph.input+i*@width)*4, @width*4] = @images.row(id)
       end
       positions = ((@position...@position+ids.size).to_a + [@position+ids.size-1]*(pad-ids.size)).pack('L<*')
+      text_positions, seen_words = branch_words(ids.size, pad, parents) || [positions, chain_words(ids.size, pad)]
       if pad > ids.size
         padding = (pad-ids.size)*@width*4
         arena[(graph.input+ids.size*@width)*4, padding] = "\0" * padding
@@ -381,6 +414,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @active.each do |g, _, a|
         next if !head && g == @active.last.first
         a[g.position*4, positions.bytesize] = positions
+        rope, seen = g.branch_inputs
+        next unless rope
+        a[rope*4, text_positions.bytesize] = text_positions
+        a[seen*4, seen_words.bytesize] = seen_words
       end
       if head && @history
         g, _, a = @active.last
