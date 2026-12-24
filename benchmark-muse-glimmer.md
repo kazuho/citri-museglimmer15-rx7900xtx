@@ -102,6 +102,19 @@ The comparison on the same rounds had given 13.5% and 9.3%, so it overstates the
 
 Quantizations that `muse_verify_int8` cannot read (all but Q4_K with one scale per super-block) keep seven proposals. The tables in the sections below predate long rounds and use width 8.
 
+### Branches
+
+A verification's rows may branch: each row has its own cache slot, its position in the text and the set of rows it sees. This costs nothing measurable (21.03 ms for eight rows at 52,000 positions with or without branches, 24.36 ms for sixteen). When the drafter proposes fewer than seven tokens, the empty rows hold other paths through its lattice, the likeliest first, and the round runs sixteen rows if those promise at least one more token (`DFlash2::WIDE_GAIN`). The proposals are drawn and accepted as before. Where one is rejected, or all are accepted, the token drawn from the target may be a branch's, and the round goes on along it, so the output's distribution does not change (`test/dflash2_test.rb` checks it on a toy target). The K/V and features of a kept branch then move to where a chain leaves them, in 0.16 ms. Rounds with penalties do not branch.
+
+With `bin/citri-bench` (20 seeds), against `986a3d5`:
+
+| Prompt | Chains only | Branches | | Tokens per round | Time per round |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Python | 159.8 ± 14.3 | 166.3 ± 13.5 | +4.0% | 4.10 to 4.40 | 25.7 to 26.5 ms |
+| English | 137.2 ± 11.7 | 147.7 ± 12.9 | +7.7% | 3.44 to 3.87 | 25.2 to 26.2 ms |
+
+A simulation on recorded rounds, comparing each set of rows with the text that followed, had given 4.0% and 7.9%. In it, going to sixteen rows for 0.3 more tokens gave 0.8% and 4.7%, and never doing so 3.8% and 5.8%. A row behind others sums its keys in another order, so that logits differ in rounding, as they do between eight and sixteen rows, and greedy texts can part at near-ties.
+
 ### Weight layout
 
 Q4_K holds a scale and a minimum for each of a super-block's eight blocks, 16 bytes per 256 weights. In Muse Glimmer's INT4 files, and in unsloth's Q4_K_M drafter, the eight are equal, and the kernels need only two FP16 products. Computing those at load takes 132 words per 1,024 weights instead of 144, with the same results and 1.3 GiB less VRAM. A first version kept the tiles of 32 blocks ("132-word tiles" below); the engine, since `89e5766`, stores sixteen rows side by side at the same size (`citri_row_strips`; below). Q4_K that cannot be recoded runs from GGUF-sized tiles, with `--disable-recode`. Verification:
