@@ -48,6 +48,7 @@ void citri_link(Compute *dst, Compute *src, uint64_t input, uint64_t output, uin
 int citri_begin_prompt(Compute *c);
 int citri_begin_extra(Compute *c, unsigned slot);
 void citri_local_copies(Compute *c, const VkBufferCopy *copies, uint32_t count);
-int citri_run_chain(Compute **groups, uint32_t count, int mode);
+// poll: wait without letting the CPU sleep, for runs of a few milliseconds.
+int citri_run_chain(Compute **groups, uint32_t count, int mode, int poll);
 int citri_run_draft(Compute *c, uint32_t inject_mode);
 int citri_run_target(Compute **groups, uint32_t count, int head, uint32_t mode, int restore, int checkpoint);

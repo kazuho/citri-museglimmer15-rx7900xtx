@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define MAX_TIMESTAMPS 8192
 #define EXTRA_COMMANDS 29  /* modes 2..30, including wide prompt tails */
@@ -67,6 +68,7 @@ struct Compute {
     VkQueryPool timers;
     float timestamp_ns;
     uint32_t timed_dispatches;
+    VkFence done; /* the completion of runs that this arena starts */
     char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
 };
 
@@ -74,6 +76,7 @@ void citri_free(Compute *c) {
     if (!c) return;
     if (c->device) {
         vkDeviceWaitIdle(c->device);
+        vkDestroyFence(c->device, c->done, NULL);
         vkDestroyQueryPool(c->device, c->timers, NULL);
         vkDestroyCommandPool(c->device, c->commands, NULL);
         vkDestroyDescriptorPool(c->device, c->descriptors, NULL);
@@ -448,6 +451,8 @@ int citri_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t len
     }
     VkCommandPoolCreateInfo cp = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = family};
     CHECK(vkCreateCommandPool(c->device, &cp, NULL, &c->commands));
+    VkFenceCreateInfo fence = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    CHECK(vkCreateFence(c->device, &fence, NULL, &c->done));
     VkCommandBufferAllocateInfo ca = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
         .commandPool = c->commands, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
     CHECK(vkAllocateCommandBuffers(c->device, &ca, &c->cmd));
@@ -1166,9 +1171,32 @@ void citri_local_copies(Compute *c, const VkBufferCopy *copies, uint32_t count) 
                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
 }
 
+static uint64_t now_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
+}
+
+// Wait for a run that signals c->done. A core that waits for the interrupt
+// often enters its deepest idle state, which takes 350 us to leave (C3 on a
+// Ryzen 7 5700G). That is a tenth of a draft and nothing to a prompt batch,
+// so callers have short runs polled; one that takes over POLL_NS after all
+// (a GPU that hangs or that others use) gets the blocking wait.
+#define POLL_NS 100000000u
+static VkResult wait_run(Compute *c, int poll) {
+    VkResult rc = VK_NOT_READY;
+    for (uint64_t start = poll ? now_ns() : 0; poll && now_ns() - start < POLL_NS;) {
+        if ((rc = vkGetFenceStatus(c->device, c->done)) != VK_NOT_READY) return rc;
+#if defined(__x86_64__)
+        __builtin_ia32_pause();
+#endif
+    }
+    return vkWaitForFences(c->device, 1, &c->done, VK_TRUE, UINT64_MAX);
+}
+
 // Submit complete device-side schedules in order, with a single host wait for
 // the result. A speculative round can restore, checkpoint and verify here.
-static int run_sequence(Compute **groups, uint32_t count, const uint32_t *steps, uint32_t n) {
+static int run_sequence(Compute **groups, uint32_t count, const uint32_t *steps, uint32_t n, int poll) {
     if (!count || !n || n > 3) return VK_ERROR_INITIALIZATION_FAILED;
     VkCommandBuffer cmds[n * count];
     uint32_t total = 0;
@@ -1184,13 +1212,15 @@ static int run_sequence(Compute **groups, uint32_t count, const uint32_t *steps,
         }
     }
     VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = total, .pCommandBuffers = cmds};
-    VkResult rc = vkQueueSubmit(groups[0]->queue, 1, &submit, VK_NULL_HANDLE);
-    return rc == VK_SUCCESS ? vkQueueWaitIdle(groups[0]->queue) : rc;
+    Compute *c = groups[0];
+    VkResult rc = vkResetFences(c->device, 1, &c->done);
+    if (rc == VK_SUCCESS) rc = vkQueueSubmit(c->queue, 1, &submit, c->done);
+    return rc == VK_SUCCESS ? wait_run(c, poll) : rc;
 }
 
-int citri_run_chain(Compute **groups, uint32_t count, int mode) {
+int citri_run_chain(Compute **groups, uint32_t count, int mode, int poll) {
     uint32_t step[] = {count,(uint32_t)mode};
-    return run_sequence(groups,count,step,1);
+    return run_sequence(groups,count,step,1,poll);
 }
 
 // Feature injection writes committed K/V. Queue it immediately before the
@@ -1198,7 +1228,7 @@ int citri_run_chain(Compute **groups, uint32_t count, int mode) {
 int citri_run_draft(Compute *c, uint32_t inject_mode) {
     if (inject_mode!=2 && inject_mode!=3) return VK_ERROR_INITIALIZATION_FAILED;
     uint32_t steps[]={1,inject_mode,1,0};
-    return run_sequence(&c,1,steps,2);
+    return run_sequence(&c,1,steps,2,0);
 }
 
 // Prefix restoration is optional and belongs to the next target read. The
@@ -1210,5 +1240,5 @@ int citri_run_target(Compute **groups, uint32_t count, int head, uint32_t mode, 
     if (checkpoint) { steps[2*n] = trunk; steps[2*n+1] = 5; ++n; }
     steps[2*n] = head ? count : trunk;
     steps[2*n+1] = mode;
-    return run_sequence(groups,count,steps,n+1);
+    return run_sequence(groups,count,steps,n+1,0);
 }

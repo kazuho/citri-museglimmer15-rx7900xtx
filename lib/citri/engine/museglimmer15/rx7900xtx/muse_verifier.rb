@@ -387,7 +387,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         history = g.write_penalty_history(a, @history, ids)
         @history = history unless @pending
       end
-      Compute.check(Compute.run_chain(@chain, head ? @active.size : @active.size-1, mode))
+      # Prompt batches (mode 1) take long enough to wait for asleep.
+      Compute.check(Compute.run_chain(@chain, head ? @active.size : @active.size-1, mode, mode != 1))
       @position += ids.size
       return unless head
       g, _, a = @active.last

@@ -97,7 +97,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # The lattice rows of the block's other proposals, after lattice.
     def rest_lattice
       t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-      Compute.check(Compute.run_chain([@ctx], 1, MuseDrafter::REST_MODE))
+      Compute.check(Compute.run_chain([@ctx], 1, MuseDrafter::REST_MODE, true))
       @seconds[:rest] += Process.clock_gettime(Process::CLOCK_MONOTONIC)-t
       @seconds[:rests] += 1
       @arena[@graph.output*4+@graph.lattice_bytes, @graph.rest_bytes]
@@ -122,7 +122,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         @arena[@graph.anchor*4, 4] = [anchor].pack('L<')
       end
       t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-      Compute.check(Compute.run_chain([@ctx], 1, mode))
+      Compute.check(Compute.run_chain([@ctx], 1, mode, true))
       key = mode == 1 ? :run : :inject
       @seconds[key] += Process.clock_gettime(Process::CLOCK_MONOTONIC)-t
       @seconds[mode == 1 ? :runs : :injections] += 1

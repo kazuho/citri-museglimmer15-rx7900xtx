@@ -128,7 +128,7 @@ static unsigned chain_count(VALUE array, VALUE count) {
 typedef struct {
     Compute *c, **items;
     unsigned count;
-    int kind, head, restore, checkpoint, status;
+    int kind, head, restore, checkpoint, poll, status;
     uint32_t mode;
     Compute *owner;
 } Submission;
@@ -142,7 +142,7 @@ static void *submit_body(void *data) {
     case SUBMIT_FINISH: s->status = citri_finish(s->c); break;
     case SUBMIT_DRAFT: s->status = citri_run_draft(s->c, s->mode); break;
     case SUBMIT_UPLOAD: s->status = citri_upload_region(s->c, s->owner, s->mode); break;
-    case SUBMIT_CHAIN: s->status = citri_run_chain(s->items, s->count, (int)s->mode); break;
+    case SUBMIT_CHAIN: s->status = citri_run_chain(s->items, s->count, (int)s->mode, s->poll); break;
     case SUBMIT_TARGET:
         s->status = citri_run_target(s->items, s->count, s->head, s->mode, s->restore, s->checkpoint);
         break;
@@ -155,12 +155,15 @@ static VALUE submit(Submission *s) {
     return INT2NUM(s->status);
 }
 
-static VALUE run_chain(VALUE self, VALUE array, VALUE count, VALUE mode) {
+/* run_chain(contexts, count, mode, poll = false) */
+static VALUE run_chain(int argc, VALUE *argv, VALUE self) {
+    VALUE array, count, mode, poll;
+    rb_scan_args(argc, argv, "31", &array, &count, &mode, &poll);
     unsigned n = chain_count(array, count);
     VALUE storage;
     Compute **items = RB_ALLOCV_N(Compute *, storage, n);
     chain(array, items, n);
-    Submission s = {.kind = SUBMIT_CHAIN, .items = items, .count = n, .mode = (uint32_t)NUM2INT(mode)};
+    Submission s = {.kind = SUBMIT_CHAIN, .items = items, .count = n, .mode = (uint32_t)NUM2INT(mode), .poll = RTEST(poll)};
     VALUE status = submit(&s);
     RB_ALLOCV_END(storage);
     return status;
@@ -469,7 +472,7 @@ void citri_init_compute(VALUE citri) {
     rb_define_singleton_method(mod, "mapped", mapped, 1);
     rb_define_singleton_method(mod, "compact_staging", compact, 3);
     rb_define_singleton_method(mod, "transfer_address", transfer, 3);
-    rb_define_singleton_method(mod, "run_chain", run_chain, 3);
+    rb_define_singleton_method(mod, "run_chain", run_chain, -1);
     rb_define_singleton_method(mod, "run_target", run_target, 6);
     rb_define_singleton_method(mod, "workspace_masks", r_workspace_masks, 3);
     rb_define_singleton_method(mod, "device_name", r_device_name, 1);
