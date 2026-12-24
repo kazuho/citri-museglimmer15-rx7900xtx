@@ -18,7 +18,7 @@
 require_relative '../lib/citri/engine/museglimmer15/rx7900xtx/muse_speculative'
 require_relative '../lib/citri/engine/museglimmer15/rx7900xtx/native'
 
-module Citri
+class Citri::Engine::MuseGlimmer15::RX7900XTX
   module ComponentDrop
     module_function
 
@@ -91,7 +91,8 @@ module Citri
   MuseDrafter.prepend(DrafterComponentDrop)
 end
 
-include Citri
+GGUF, Vocab, Compute, Weights, MuseGlimmer, MuseVerifier, MuseDraft =
+  %i[GGUF Vocab Compute Weights MuseGlimmer MuseVerifier MuseDraft].map { |name| Citri::Engine::MuseGlimmer15::RX7900XTX.const_get(name) }
 
 def clock = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 def median(times) = times.sort[times.size/2]
@@ -147,8 +148,10 @@ end
 
 # [component, labels, bytes or nil (tensor names whose sizes add up)]
 def components(mode)
-  proj = mode == 'decode' ? ->(t) { "projection #{t}" } : ->(t) { "muse_verify_rows8 #{t}" }
-  gate = mode == 'decode' ? 'projection ffn_gate' : 'muse_verify_rows_swiglu8 ffn_gate'
+  # muse_rows reads recoded matrices, muse_verify_rows the others.
+  rows = ENV['DISABLE_RECODE'] == '1' ? 'muse_verify_rows' : 'muse_rows'
+  proj = mode == 'decode' ? ->(t) { "projection #{t}" } : ->(t) { "#{rows}8 #{t}" }
+  gate = mode == 'decode' ? 'projection ffn_gate' : "#{rows}_swiglu8 ffn_gate"
   case mode
   when 'decode'
     [['gate+up', [gate], %w[ffn_gate ffn_up]],
@@ -157,9 +160,8 @@ def components(mode)
      ['attn_output', [proj['attn_output']], %w[attn_output]],
      ['output head', [proj['output']], %w[output]],
      ['attention', ['attention_tile']],
-     ['norm units', ['muse_norm_scalar', 'muse_norm_scalar post_attention_norm', 'muse_norm_scalar post_ffw_norm']],
+     ['norm units', ['muse_norm_scalar', *%w[attn_norm post_attention_norm post_ffw_norm output_norm].map { |t| "muse_norm_scalar #{t}" }]],
      ['SwiGLU quantization', ['op 26', 'op 33']],
-     ['input and head norms', ['op 26 attn_norm', 'op 33 attn_norm', 'op 26 output_norm', 'op 33 output_norm']],
      ['Q/K norms', ['op 5 attn_q_norm', 'op 5 attn_k_norm']],
      ['rotary, cache and others', ['op 28', 'op 13', 'op 29', 'prepare post_ffw_norm', 'op 12', 'op 10', 'op 0', 'op 23', 'op 32']]]
   when 'verify'
@@ -169,7 +171,7 @@ def components(mode)
      ['attn_output', [proj['attn_output']], %w[attn_output]],
      ['output head', [proj['output']], %w[output]],
      ['attention', %w[muse_prompt_attention_short muse_prompt_attention_full_short]],
-     ['norm units', ['muse_norm_scalar', 'muse_norm_scalar post_attention_norm', 'muse_norm_scalar post_ffw_norm']],
+     ['norm units', ['muse_norm_scalar', *%w[attn_norm post_attention_norm post_ffw_norm output_norm].map { |t| "muse_norm_scalar #{t}" }]],
      ['SwiGLU and input quantization', ['op 34', 'op 26', 'op 30', 'op 27']],
      ['rotary, cache and others', ['op 28', 'op 5', 'op 13', 'op 29', 'op 0', 'prepare_prompt', 'op 12', 'op 10', 'op 23', 'op 32']]]
   when 'prefill'
@@ -187,25 +189,26 @@ def components(mode)
      ['cache writes (op 28)', ['op 28']],
      ['residual and others (ops 12, 29, 10, 0)', ['op 12', 'op 29', 'op 10', 'op 0']]]
   else
-    [['output head, 8 rows', ['muse_verify_rows8 output'], %w[target:output]],
+    [['output head, 8 rows', ["#{rows}8 output"], %w[target:output]],
      ['gate+up, 16 rows', ['muse_verify_swiglu ffn_gate'], %w[ffn_gate ffn_up]],
      ['ffn_down', ['muse_verify_int8 ffn_down'], %w[ffn_down]],
      ['BF16 conv projections', ['muse_verify_f16 attn_conv_proj', 'muse_verify_f16 ffn_conv_proj', 'muse_verify_f16 selector_hidden'], %w[attn_conv_proj ffn_conv_proj selector_hidden]],
      ['fc, Q, K, V, attn_output', %w[fc attn_q attn_k attn_v attn_output].map { |t| "muse_verify_int8 #{t}" }, %w[fc attn_q attn_k attn_v attn_output]],
      ['op 0 (norm)', ['op 0']],
      ['attention', ['muse_prompt_attention4_short']],
-     ['norm units', ['muse_norm_scalar']],
+     ['norm units', ['muse_norm_scalar', 'muse_norm_scalar enc.output_norm', 'muse_norm_scalar output_norm']],
      ['top 16 and selector', %w[dflash2_top16 muse_selector]],
      ['gather, quantization, rotary', ['muse_features', 'op 26', 'op 30', 'op 27', 'op 28', 'op 5', 'op 24', 'op 13', 'op 34']]]
   end
 end
 
-# Bytes of the named tensors across layers (sizes from consecutive offsets).
-def tensor_bytes(path)
-  model = GGUF.new(path, recode: ENV['DISABLE_RECODE'] != '1')
+# Bytes of the named tensors across layers, as the engine stores them (from
+# consecutive offsets; recoded Q4_K takes 132 bytes for 144).
+def tensor_bytes(path, recode: true)
+  model = GGUF.new(path)
   ordered = model.tensors.values.sort_by(&:offset)
   sizes = Hash.new(0)
-  ordered.each_cons(2) { |a, b| sizes[a.name.sub(/\Ablk\.\d+\./, '').delete_suffix('.weight')] += b.offset - a.offset }
+  ordered.each_cons(2) { |a, b| sizes[a.name.sub(/\Ablk\.\d+\./, '').delete_suffix('.weight')] += (b.offset - a.offset) * (recode && a.type == 'Q4_K' ? 132 : 144) / 144 }
   sizes
 end
 
@@ -227,7 +230,7 @@ def run_child(mode, labels, target_path, draft_path)
   Float(out[/median ([\d.]+)/, 1] || abort("#{mode} #{labels.inspect} failed"))
 end
 
-target_bytes = tensor_bytes(target_path)
+target_bytes = tensor_bytes(target_path, recode: ENV['DISABLE_RECODE'] != '1')
 draft_bytes = tensor_bytes(draft_path)
 modes.each do |mode|
   base = run_child(mode, nil, target_path, draft_path)
