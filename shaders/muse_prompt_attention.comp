@@ -71,37 +71,45 @@ bool visible(uint slot,uint pos) {
     return p.ring==0 || pos-at<p.window;
 }
 
-// The 32 channels of one key in group `part` of a full cache, as FP32,
-// from a 4-bit group: an FP16 scale and offset, then eight codes per word.
-void load_group(uint base,uint slot,uint kvhead,uint part,out float x[32]) {
-    uint group=(slot*p.kvheads+kvhead)*(DIM/32)+part;
-    uint words[5];
-    [[unroll]] for(uint j=0;j<5;j++) words[j]=slot<=last_slot ? w[base+group*5+j] : 0u;
-    vec2 factors=unpackHalf2x16(words[0]);
-    [[unroll]] for(uint j=0;j<32;j++) x[j]=(float((words[1+j/8]>>(4*(j%8)))&15u)+factors.y)*factors.x;
+#ifdef FULL_CACHE
+#if WAVES != 8
+#error a full cache takes one thread per key and group, for K and V
+#endif
+// Full caches: one thread per key and group of 32 channels, for K (the first
+// four waves) and for V. A group is an FP16 scale and offset, then eight
+// 4-bit codes per word. Unwritten slots, which no row sees, read the last one.
+void fetch(uint slot0,uint kvhead,out uint raw[5]) {
+    uint i=gl_LocalInvocationIndex, b=i%128;
+    uint key=i<128 ? b/4 : 2*(b/8)+b%2, part=i<128 ? b%4 : (b/2)%4;
+    uint at=(i<128 ? p.k : p.v)+((min(slot0+key,last_slot)*p.kvheads+kvhead)*(DIM/32)+part)*5;
+    [[unroll]] for(uint j=0;j<5;j++) raw[j]=w[at+j];
 }
-uint pack_halves(float a,float b) { return packFloat2x16(f16vec2(a,b)); }
-// Full caches only: one thread per key and group of 32 channels writes K as
-// sixteen words; one thread per pair of keys and group writes V^T, each
-// channel's pair of keys as one word.
-void stage(uint slot0,uint kvhead) {
-    const uint parts=DIM/32;
-    uint tid=gl_LocalInvocationIndex;
-    for(uint i=tid;i<KEYS*parts+KEYS/2*parts;i+=32*WAVES) {
-        float x[32];
-        if(i<KEYS*parts) {
-            uint key=i/parts, part=i%parts;
-            load_group(p.k,slot0+key,kvhead,part,x);
-            [[unroll]] for(uint j=0;j<16;j++) staged[key*KEY_STRIDE+part*16+j]=pack_halves(x[2*j],x[2*j+1]);
-        } else {
-            uint b=i-KEYS*parts, pair=b/parts, part=b%parts;
-            float y[32];
-            load_group(p.v,slot0+2*pair,kvhead,part,x);
-            load_group(p.v,slot0+2*pair+1,kvhead,part,y);
-            [[unroll]] for(uint j=0;j<32;j++) staged[VALUES+(part*32+j)*VALUE_STRIDE+pair]=pack_halves(x[j],y[j]);
+// K's threads write sixteen words. V^T holds each channel's pair of keys as
+// one word: the pair's two threads swap halves and write sixteen channels each.
+void stage(uint raw[5]) {
+    uint b=gl_LocalInvocationIndex%128;
+    vec2 factors=unpackHalf2x16(raw[0]);
+    f16vec2 x[16];
+    [[unroll]] for(uint g=0;g<4;g++) {
+        uint even=raw[1+g]&0x0f0f0f0fu, odd=(raw[1+g]>>4)&0x0f0f0f0fu;
+        [[unroll]] for(uint j=0;j<4;j++)
+            x[4*g+j]=f16vec2((float((even>>(8*j))&255u)+factors.y)*factors.x,(float((odd>>(8*j))&255u)+factors.y)*factors.x);
+    }
+    if(gl_SubgroupID<4) {
+        uint at=(b/4)*KEY_STRIDE+(b%4)*16;
+        [[unroll]] for(uint j=0;j<16;j++) staged[at+j]=packFloat2x16(x[j]);
+    } else {
+        uint second=b%2, at=VALUES+(((b/2)%4)*32+16*second)*VALUE_STRIDE+b/8;
+        [[unroll]] for(uint j=0;j<8;j++) {
+            uint low=packFloat2x16(x[j]), high=packFloat2x16(x[8+j]);
+            uint own=second==0 ? low : high, other=subgroupShuffleXor(second==0 ? high : low,1);
+            uint a=second==0 ? own : other, c=second==0 ? other : own;
+            staged[at+2*j*VALUE_STRIDE]=(a&0xffffu)|(c<<16);
+            staged[at+(2*j+1)*VALUE_STRIDE]=(a>>16)|(c&0xffff0000u);
         }
     }
 }
+#endif
 
 // Sliding-window rings already hold FP16 in tile order: a key's channels
 // are contiguous, and so are a value block's sixteen slots per channel. One
@@ -233,6 +241,11 @@ void main() {
     float mx=-1.0/0.0, sum=0;
     MAT(float,gl_MatrixUseAccumulator) acc[8];
     [[unroll]] for(uint d=0;d<8;d++) acc[d]=MAT(float,gl_MatrixUseAccumulator)(0.0);
+#ifdef FULL_CACHE
+    // Each chunk's codes load beside the matrices of the chunk before it.
+    uint codes[5];
+    fetch(begin,kvhead,codes);
+#endif
     for(uint chunk=begin;chunk<end;chunk+=KEYS) {
         // Skip ring chunks outside every row's window. Rows see positions
         // in (bottom - window, top]; the result is the same for all lanes.
@@ -251,7 +264,8 @@ void main() {
         }
         barrier();
 #ifdef FULL_CACHE
-        stage(chunk,kvhead);
+        stage(codes);
+        fetch(chunk+KEYS,kvhead,codes);
 #else
         copy_ring(chunk,kvhead);
 #endif
@@ -289,10 +303,11 @@ void main() {
         }
         float next=max(mx,max(local,subgroupShuffleXor(local,16)));
         float factor=mx==-1.0/0.0 ? 0.0 : exp(mx-next);
-        float total=0;
+        // Hidden keys score -inf, whose factor is 0, also if all of them are.
+        float total=0, top_score=next==-1.0/0.0 ? 0.0 : next;
         MAT(float16_t,gl_MatrixUseB) pt[2];
         [[unroll]] for(uint t=0;t<2;t++) [[unroll]] for(uint i=0;i<8;i++) {
-            float f=next==-1.0/0.0 || s[t][i]==-1.0/0.0 ? 0.0 : exp(s[t][i]-next);
+            float f=exp(s[t][i]-top_score);
             total+=f;
             float other=subgroupShuffleXor(f,16);
 #if defined(FULL_CACHE) && !defined(REGISTER_QUERIES)
@@ -312,8 +327,9 @@ void main() {
         sum=sum*factor+total+subgroupShuffleXor(total,16);
         mx=next;
         // O^T += V^T P^T: each lane's accumulators belong to its token.
+        // Most chunks raise no token's maximum.
+        if(!subgroupAll(factor==1.0)) [[unroll]] for(uint d=0;d<8;d++) acc[d]=acc[d]*factor;
         [[unroll]] for(uint d=0;d<8;d++) {
-            acc[d]=acc[d]*factor;
             [[unroll]] for(uint t=0;t<2;t++) {
                 MAT(float16_t,gl_MatrixUseA) a;
                 coopMatLoad(a,staged,VALUES+16*d*VALUE_STRIDE+8*t,VALUE_STRIDE,gl_CooperativeMatrixLayoutRowMajor);
