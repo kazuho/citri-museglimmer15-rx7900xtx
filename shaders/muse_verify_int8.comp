@@ -129,7 +129,7 @@ void main() {
                 uint x0=words[m0][b], x1=words[m0+1][b];
                 uint part[4]=uint[4](x0&0x0f0f0f0fu,(x0>>4)&0x0f0f0f0fu,x1&0x0f0f0f0fu,(x1>>4)&0x0f0f0f0fu);
                 MAT(int8_t,gl_MatrixUseA) wa;
-                [[unroll]] for(uint e=0;e<16;e++) wa[e]=int8_t((part[e/4]>>(8*(e%4)))&255u);
+                [[unroll]] for(uint e=0;e<4;e++) { i8vec4 v=unpack8(int(part[e])); wa[4*e]=v.x; wa[4*e+1]=v.y; wa[4*e+2]=v.z; wa[4*e+3]=v.w; }
                 sums=coopMatMulAdd(wa,xb[ks],sums);
             }
             float group_total=float(total_h);
