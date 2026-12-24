@@ -214,6 +214,7 @@ Eight-row verifications gain nothing from this (21.91 ms either way) and keep th
 
 Tried without gain:
 
+- Overlapping each norm with the matrix before it: not built. Dropping the wait before every norm, which gives wrong output and bounds the gain, takes the 8-row check at 20,000 positions from 20.55 to 20.15 ms. A correct version has to wait for flags between dispatches, which cost more than that where it was tried ("Waits in verification").
 - The rotation of queries and keys with all its loads at once: no faster, and the output changes in the last bits.
 - Full attention of prompt batches with sixteen waves per workgroup, so that a chunk is unpacked once for all sixteen query heads of a K/V head: 7.57 ms from 7.95 for the layer alone, but a whole batch takes 362.7 ms from 360.8 at 30,000 positions and 392.5 from 394.3 at 52,000.
 - Full attention: two staging buffers, so that a step needs one barrier; 36 or 72 splits instead of 48; operands loaded one to four tiles ahead.
