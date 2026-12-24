@@ -32,6 +32,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         raise ArgumentError, 'expected function parameters schema' unless params.is_a?(Hash) && params.fetch('properties', {}).is_a?(Hash)
         [f['name'], params.fetch('properties', {})]
       end
+      @required = @tools.to_h do |tool|
+        f = tool['function']
+        [f['name'], Array((f['parameters'] || {})['required'])]
+      end
       @images = []
     end
 
@@ -107,27 +111,36 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
 
     QUOTED = %q{(?:"([^"]*)"|'([^']*)')}
-    INVOKE = /<\s*atem:\s*invoke\s+name\s*=\s*#{QUOTED}\s*>\s*/
-    INVOKE_END = %r{\A<\s*/\s*atem:\s*invoke\s*>}
-    PARAMETER = %r{\A<\s*atem:\s*parameter\s+name\s*=\s*#{QUOTED}\s*>(.*?)<\s*/\s*atem:\s*parameter\s*>\s*}m
-    BLOCK_TAG = %r{\s*<\s*/?\s*atem:\s*function_calls\s*>\s*}
+    # Tag drift the model emits as it degrades: spaces anywhere inside a
+    # tag, single quotes, a missing invoke name, junk or a broken parameter
+    # between complete ones.
+    INVOKE = /<\s*atem\s*:\s*invoke(?:\s+name\s*=\s*#{QUOTED})?\s*>\s*/
+    INVOKE_END = %r{\A<\s*/\s*atem\s*:\s*invoke\s*>}
+    PARAMETER = %r{\A<\s*atem\s*:\s*parameter\s+name\s*=\s*#{QUOTED}\s*>(.*?)<\s*/\s*atem\s*:\s*parameter\s*>\s*}m
+    PARAMETER_START = /<\s*atem\s*:\s*parameter\b/
+    BLOCK_TAG = %r{\s*<\s*/?\s*atem\s*:\s*function_calls\s*>\s*}
     # Any other tag, or the start of one at the end of the text.
-    OTHER_TAG = %r{<\s*/?\s*(?:atem:|(?:a(?:t(?:em?)?)?)?\z)}
+    OTHER_TAG = %r{<\s*/?\s*(?:atem\s*:|(?:a(?:t(?:em?)?)?)?\z)}
 
     # The function calls of a message to a tool recipient that parse_call
     # refuses, and the text around them: several calls, spaces inside tags,
-    # single quotes, and names with a namespace that no tool has. Nil unless
-    # every call in the message is complete and names a known function, so
-    # that no call is lost and none runs with part of its arguments.
-    def parse_calls(text)
+    # single quotes, names with a namespace that no tool has (or the bare
+    # name of a namespaced tool), an invoke with no name (the recipient
+    # names the tool), and junk or a broken parameter between complete
+    # ones. Nil unless every call in the message is complete and names a
+    # known function, so that no call is lost; a call that had a parameter
+    # skipped must still carry every required one, so none runs with part
+    # of its arguments. Calls cut off by max_tokens stay text: running a
+    # tool with incomplete arguments could do harm.
+    def parse_calls(text, recipient = nil)
       calls, around, rest = [], +'', text
       while (invoke = INVOKE.match(rest))
         around << invoke.pre_match
-        name = unescape(invoke[1] || invoke[2])
-        name = name.split('.').last unless @schemas.key?(name)
-        return unless @schemas.key?(name)
-        args, rest = arguments(name, invoke.post_match, PARAMETER)
+        name = resolve_name(invoke[1] || invoke[2] || recipient)
+        return unless name
+        args, rest, skipped = tolerant_arguments(name, invoke.post_match)
         return unless (closing = INVOKE_END.match(rest))
+        return if skipped && !(@required.fetch(name, []) - args.keys).empty?
         calls << function_call(name, args)
         rest = closing.post_match
       end
@@ -167,6 +180,50 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         text = param.post_match
       end
       [args, text]
+    end
+
+    # A tool name as written, resolved against the known tools: exact, the
+    # bare name of a namespaced tool or the reverse, or a unique suffix.
+    # Nil when nothing or more than one tool matches.
+    def resolve_name(written)
+      return unless written
+      name = unescape(written)
+      return name if @schemas.key?(name)
+      hits = @schemas.keys.select { |k| k == name.split('.').last || name == k.split('.').last }
+      hits = @schemas.keys.select { |k| k.end_with?(".#{name}") || name.end_with?(".#{k}") } if hits.empty?
+      hits.first if hits.size == 1
+    end
+
+    # The complete arguments TEXT starts with and the text after them,
+    # skipping junk and broken parameters between complete ones; the third
+    # value says whether anything was skipped.
+    def tolerant_arguments(name, text)
+      args, skipped = {}, false
+      loop do
+        param = PARAMETER.match(text)
+        param = nil if param && param[3].match?(PARAMETER_START)
+        if param
+          *key, val = param.captures
+          key = unescape(key.compact.first)
+          schema = @schemas.fetch(name)[key]
+          if schema.is_a?(Hash) && schema['type'] && schema['type'] != 'string'
+            begin
+              val = JSON.parse(val)
+            rescue JSON::ParserError
+              # Some schemas allow either strings or other JSON values.
+            end
+          end
+          args[key] = val
+          text = param.post_match
+        elsif INVOKE_END.match?(text)
+          return [args, text, skipped]
+        elsif (jump = text.index(PARAMETER_START, 1))
+          skipped = true
+          text = text[jump..]
+        else
+          return [args, text, true]
+        end
+      end
     end
 
     def function_call(name, args)

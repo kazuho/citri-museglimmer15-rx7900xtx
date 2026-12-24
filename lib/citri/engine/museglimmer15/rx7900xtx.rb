@@ -182,6 +182,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     output = nil
     header = conversation ? +''.b : nil
     call_bytes = nil
+    call_recipient = nil
     calls = 0
     text = proc { |field| Output.new(stops) { |s| yield field, s } }
     output = text.call(:content) unless conversation
@@ -192,7 +193,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
           body = ''
           found = [call]
         elsif @tolerant_tool_calls
-          found, body = conversation.parse_calls(body) || [[], body]
+          found, body = conversation.parse_calls(body, call_recipient) || [[], body]
         else
           found = []
         end
@@ -221,6 +222,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
             output = text.call(recipient == 'self' ? :reasoning_content : :content)
           else
             call_bytes = +''.b
+            call_recipient = recipient
           end
         elsif conversation && (id == @message_end || id == @message_start)
           finish.call

@@ -86,6 +86,30 @@ class MuseChatTest < Minitest::Test
      block(invoke, '<atem:invoke>'), 'not a call'].each { |text| assert_nil chat.parse_calls(text), text }
   end
 
+  def test_parse_calls_recovers_from_drift
+    tools = [WEATHER, {'type'=>'function', 'function'=>{'name'=>'functions.get_time',
+             'parameters'=>{'type'=>'object', 'properties'=>{'city'=>{'type'=>'string'}}, 'required'=>['city']}}}]
+    chat = Citri::Engine::MuseGlimmer15::RX7900XTX::MuseChat.new([{'role'=>'user', 'content'=>'Hi'}], tools, 'auto', reasoning: 'low')
+    names = ->(text, recipient = nil) { chat.parse_calls(text, recipient)&.first&.map { |c| [c.dig(:function, :name), JSON.parse(c.dig(:function, :arguments))] } }
+    # Spaces inside tags, including around the colon.
+    assert_equal [['get_weather', {'city'=>'Paris'}]], names.(block(invoke).gsub('atem:', 'atem :').gsub('<atem', '< atem').gsub('</atem', '</ atem'))
+    # An invoke with no name takes the name of its recipient; without one, text.
+    assert_equal [['get_weather', {'city'=>'Paris'}]], names.(block(invoke.sub(' name="get_weather"', '')), 'get_weather')
+    assert_nil names.(block(invoke.sub(' name="get_weather"', '')))
+    # The bare name of a namespaced tool.
+    assert_equal [['functions.get_time', {'city'=>'Paris'}]], names.(block(invoke('get_time')))
+    # Junk and a broken optional parameter between complete ones.
+    drifted = "<atem:function_calls>\n<atem:invoke name=\"get_weather\">junk\n" +
+              "<atem:parameter name=\"days\">3\n<atem:parameter name=\"city\">Paris</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"
+    assert_equal [['get_weather', {'city'=>'Paris'}]], names.(drifted)
+    # A skipped required parameter leaves the whole message as text.
+    broken = "<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n" +
+             "<atem:parameter name=\"city\">Paris\n<atem:parameter name=\"days\">3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"
+    assert_nil names.(broken)
+    # A call cut off by max_tokens stays text.
+    assert_nil names.(block(invoke)[0...-30])
+  end
+
   # The server maps a Muse turn's messages to reasoning, content and calls.
   START, BODY, ENDING = 900, 901, 902
   PIECES = {START=>'<|start|>', BODY=>'<|message|>', ENDING=>'<|eom|>'}.freeze
