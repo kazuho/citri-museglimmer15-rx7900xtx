@@ -11,6 +11,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   def self.valid_options
     {
       '-m, --model SPEC' => "#{Models::DEFAULT} or unsloth:UD-QUANT (#{Models::UNSLOTH_QUANTS.join(', ')}), downloaded from the Hugging Face Hub, or a local GGUF (default #{Models::DEFAULT})",
+      '--disable-recode' => 'Run a main model whose Q4_K matrices cannot be recoded for the faster kernels (default: the preset\'s)',
       '--context-size N' => 'Context capacity in tokens (default 262144, or less to fit in GPU memory)',
       '--gpu INDEX' => 'Vulkan GPU index (default: an RX 7900 XTX, else another RDNA3 Radeon)',
       '--draft FILE' => 'Use this DFlash drafter GGUF (default: the preset\'s)',
@@ -44,14 +45,15 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   def initialize(model: Models::DEFAULT, context_size: nil, gpu: nil, draft: nil, vision: nil, mmproj: nil, model_id: nil, max_output_tokens: nil, seed: nil,
                  reasoning: MuseSampling::DEFAULT_EFFORT, temperature: nil, reasoning_temperature: nil, top_p: nil, top_k: nil,
                  min_p: nil, presence_penalty: nil, repetition_penalty: nil, cache_sessions: 4, cache_storage: :ram, cache_size: 4096,
-                 tolerant_tool_calls: false, share_drafter: false)
+                 tolerant_tool_calls: false, recode: nil, share_drafter: false)
     explicit = !context_size.nil?
     @context_size = integer('context-size', context_size) if explicit
     raise ArgumentError, 'draft must be a file, enabled or disabled' unless [nil, true, false].include?(draft) || draft.is_a?(String)
     raise ArgumentError, 'vision must be enabled or disabled' unless [nil, true, false].include?(vision)
     raise ArgumentError, 'tolerant-tool-calls must be enabled or disabled' unless [true, false].include?(tolerant_tool_calls)
     @tolerant_tool_calls = tolerant_tool_calls
-    model, draft, mmproj = Models.resolve(model, draft, vision, mmproj)
+    raise ArgumentError, 'recode must be enabled or disabled' unless [nil, true, false].include?(recode)
+    model, draft, mmproj, recode = Models.resolve(model, draft, vision, mmproj, recode)
     gpu_index = integer('gpu', gpu) if gpu
     raise ArgumentError, 'GPU index must be nonnegative' if gpu_index&.negative?
     raise ArgumentError, 'draft file not found' if draft && !File.file?(draft)
@@ -73,7 +75,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
                         .compact.transform_values { |v| Float(v) }
     @sampling_options[:top_k] = integer('top-k', top_k) if top_k
     @reasoning = reasoning
-    @model = GGUF.new(model)
+    @model = GGUF.new(model, recode: recode)
     raise ArgumentError, 'expected a muse-glimmer checkpoint' unless @model.metadata['general.architecture'] == 'muse-glimmer'
     maximum = @model.metadata.fetch('muse-glimmer.context_length')
     raise ArgumentError, "context size must be between 1 and #{maximum}" if explicit && !@context_size.between?(1, maximum)

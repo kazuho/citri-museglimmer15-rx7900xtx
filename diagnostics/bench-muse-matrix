@@ -9,7 +9,7 @@
 # grid for TOKENS rows (default 16); TILE=1 times tile_prompt for them
 # (8 rows per workgroup row; not for strips).
 # TILES=1 keeps the GGUF-sized tiles, which the ablation shaders and
-# muse_verify_rows read, for Q4_K that the engine stores in strips. TOKEN_TILE=N: tokens per workgroup (default 128).
+# muse_verify_rows read, for Q4_K; needed if its scales cannot be recoded. TOKEN_TILE=N: tokens per workgroup (default 128).
 require_relative '../lib/citri/engine/museglimmer15/rx7900xtx/compute'
 require_relative '../lib/citri/engine/museglimmer15/rx7900xtx/gguf'
 require_relative '../lib/citri/engine/museglimmer15/rx7900xtx/weights'
@@ -33,7 +33,7 @@ tensors = (first...first+layers).map { |l| model.tensors.fetch(tensor.name.sub(/
 tensors += tensors.map { |t| model.tensors.fetch(t.name.sub('ffn_gate', 'ffn_up')) } if swiglu
 blocks = cols/32
 weights = Citri::Engine::MuseGlimmer15::RX7900XTX::Weights
-strips = ENV['TILES'] != '1' && tensor.type == 'Q4_K' && (rows % 32).zero? && weights.shared_q4k_scales?(model.path, tensor)
+strips = ENV['TILES'] != '1' && tensor.type == 'Q4_K' && (rows % 32).zero?
 row_bytes = strips ? weights.strip_row_size(tensor) : weights.row_size(tensor)
 tables = File.binread(File.expand_path('../build/iq-tables.bin', __dir__))
 layout = {}

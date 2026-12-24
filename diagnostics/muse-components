@@ -107,7 +107,7 @@ end
 
 # One forward's median time in ms for MODE, with ENV['DROP'] applied.
 def measure(mode, target_path, draft_path)
-  model = GGUF.new(target_path)
+  model = GGUF.new(target_path, recode: ENV['DISABLE_RECODE'] != '1')
   vocab = Vocab.open(target_path)
   ids = context(vocab, Integer(ENV.fetch('POSITIONS', 2000)))
   if mode == 'prefill'
@@ -202,7 +202,7 @@ end
 
 # Bytes of the named tensors across layers (sizes from consecutive offsets).
 def tensor_bytes(path)
-  model = GGUF.new(path)
+  model = GGUF.new(path, recode: ENV['DISABLE_RECODE'] != '1')
   ordered = model.tensors.values.sort_by(&:offset)
   sizes = Hash.new(0)
   ordered.each_cons(2) { |a, b| sizes[a.name.sub(/\Ablk\.\d+\./, '').delete_suffix('.weight')] += b.offset - a.offset }

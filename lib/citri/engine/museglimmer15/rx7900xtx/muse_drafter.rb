@@ -38,6 +38,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
              meta.fetch('dflash.target_layers').size == LAYERS && meta['dflash.attention.sliding_window_pattern'] == [1]*LAYERS
         raise ArgumentError, 'expected a Muse Glimmer DFlash2 drafter'
       end
+      other = draft.tensors.each_value.find { |t| TILES.key?(t.type) && t.type != 'Q4_K' }
+      raise ArgumentError, "the drafter's quantized matrices must be Q4_K: #{other.name} of #{draft.path} is #{other.type}" if other
       @target = target
       @sources = sources
       raise ArgumentError, 'expected five tap sources' unless sources.size == LAYERS
@@ -150,7 +152,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       end
     end
 
-    def weight_source(tensor) = tensor.equal?(@target_head) ? @target.path : super
+    def weight_model(tensor) = tensor.equal?(@target_head) ? @target : super
 
     def upload_extra_parameters(arena)
       super
@@ -166,7 +168,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       File.open(@target.path, 'rb') { |io| Weights.load(io, t, arena+offset*4, false, tile_words: weight_layout(t)) }
       File.open(@model.path, 'rb') do |io|
         [[@predecessor, 'selector_predecessor.weight'], [@successor, 'selector_successor.weight']].each do |at, name|
-          Weights.load_bf16(io, @model.tensors.fetch(name), arena+at*4)
+          Weights.load(io, @model.tensors.fetch(name), arena+at*4, false)
         end
       end
     end
@@ -266,6 +268,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       offset, t, = weight('output.weight')
       cols, = t.dims
       logits = reserve(8*@vocab)
+      tables = %w[selector_predecessor selector_successor].map { |name| @model.tensors.fetch(name + '.weight') }
+      tables.each { |table| raise ArgumentError, "#{table.name} of #{@model.path} must be BF16, not #{table.type}" unless table.type == 'BF16' }
       @predecessor, @successor = Array.new(2) { reserve(@vocab*RANK/2) }
       result = alloc(@emb)
       before = 0

@@ -119,18 +119,32 @@ int citri_compact_tiles(int type,const uint8_t *src,uint32_t *dst,int cols,int r
     return 0;
 }
 
+// Whether a Q4_K super-block's eight 6-bit scales are the same, and its eight
+// minimums (q: the twelve bytes that pack them).
+static int q4k_shared(const uint8_t *q) {
+    int scale=q[0]&63, minimum=q[4]&63, mixed=0;
+    for (int j=1;j<4;j++) mixed|=(q[j]&63)!=scale || (q[j+4]&63)!=minimum;
+    for (int j=0;j<4;j++) {
+        mixed|=((q[j+8]&15)|(q[j]>>6)<<4)!=scale;
+        mixed|=((q[j+8]>>4)|(q[j+4]>>6)<<4)!=minimum;
+    }
+    return !mixed;
+}
+
 // Q4_K whose super-blocks each use one scale and one minimum, as strips of
 // sixteen rows side by side: for each 32 columns, row 0's four code words,
 // then row 1's, ... (word m holds columns 8m..8m+3 in its low nibbles and
 // 8m+4..8m+7 in its high ones), and after the strip's codes, for each 256
 // columns, a word per row: the FP16 products d*scale and dmin*-minimum that
 // the kernels use, rounded as the shaders' half_round. 33 bytes per 64
-// weights instead of the GGUF's 36.
+// weights instead of the GGUF's 36. Returns -2 if a super-block's scales or
+// minimums differ.
 int citri_row_strips(const uint8_t *src,uint32_t *dst,int cols,int rows) {
     if (cols%256 || rows%16) return -1;
     int groups=cols/256;
     size_t row_bytes=(size_t)groups*144, strip_words=(size_t)groups*528;
-    #pragma omp parallel for num_threads(4) schedule(static)
+    int mixed=0;
+    #pragma omp parallel for num_threads(4) schedule(static) reduction(|:mixed)
     for (int strip=0;strip<rows/16;strip++) {
         const uint8_t *in=src+strip*16*row_bytes;
         uint32_t *codes=dst+strip*strip_words, *factors=codes+(size_t)groups*512;
@@ -138,6 +152,7 @@ int citri_row_strips(const uint8_t *src,uint32_t *dst,int cols,int rows) {
             uint32_t packed[512], products[16];
             for (int r=0;r<16;r++) {
                 const uint8_t *b=in+r*row_bytes+g*(size_t)144;
+                mixed|=!q4k_shared(b+4);
                 // Eight bytes hold word m of blocks c (low nibbles) and c+1.
                 for (int c=0;c<8;c+=2) for (int m=0;m<4;m++) {
                     uint64_t pair, low;
@@ -160,5 +175,5 @@ int citri_row_strips(const uint8_t *src,uint32_t *dst,int cols,int rows) {
             memcpy(factors+g*(size_t)16,products,sizeof products);
         }
     }
-    return 0;
+    return mixed ? -2 : 0;
 }

@@ -26,6 +26,7 @@ parser = OptionParser.new do |o|
   o.on('--top-p P', Float, 'Nucleus probability (default from the GGUF)') { |v| options[:top_p] = v }
   o.on('--top-k K', Integer, 'Candidate count (default from the GGUF)') { |v| options[:top_k] = v }
   o.on('--model FILE', 'Target GGUF (default: the meta:int4 preset from the Hugging Face cache)') { |v| options[:model] = File.expand_path(v) }
+  o.on('--disable-recode', 'Run a --model whose Q4_K matrices cannot be recoded for the faster kernels') { options[:recode] = false }
   o.on('--draft FILE', 'DFlash drafter GGUF (default: the one next to the model)') { |v| options[:draft] = File.expand_path(v) }
   o.on('--prompt NAME_OR_FILE', "english, python (default; Strata's frozen prompts in Muse Glimmer's format) or a file with a complete raw prompt") { |v| options[:prompt] = v }
   o.on('--limit N', Integer, 'Maximum generated tokens (default 256)') { |v| options[:limit] = v }
@@ -151,7 +152,7 @@ else
   $stderr.reopen(base+'.log', 'w') if base
   engine = nil
   begin
-    engine = Muse.new(model: options[:model], draft: draft || false, vision: false, context_size: context_size)
+    engine = Muse.new(model: options[:model], draft: draft || false, vision: false, context_size: context_size, recode: options[:recode])
     client = Citri::LocalClient.new(engine)
     results = Array.new(runs) do |i|
       rounds = nil

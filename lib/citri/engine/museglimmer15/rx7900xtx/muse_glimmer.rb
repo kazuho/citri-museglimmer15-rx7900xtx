@@ -167,6 +167,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
 
     def projection_layout(cols, rows, first, second)
+      if first != second && second.nonzero? && [first, second].include?(STRIP_FORMAT)
+        raise ArgumentError, "#{@model.path} has Q4_K in only one of an FFN's gate and up, which share a kernel: it needs --disable-recode"
+      end
       kernel, groups = super
       [kernel, first == STRIP_FORMAT ? rows/32 : groups]
     end
@@ -581,17 +584,18 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       end
     end
 
-    # Whether the Q4_K weights at a tensor offset share one scale and one
-    # minimum across each super-block's eight sub-blocks (Muse Glimmer's
-    # INT4 checkpoints), checked once per file and tensor.
-    SHARED_SCALES = {}
+    # Whether a matrix is recoded to strips: all the Q4_K ones of a model
+    # are, unless it was opened with recode: false. Their super-blocks must
+    # each share one scale and one minimum (as in Muse Glimmer's INT4
+    # checkpoints); loading checks that.
     def strips?(t)
-      return false unless t.type == 'Q4_K' && (t.dims[0] % 256).zero? && (t.dims[1] % 32).zero?
-      path = weight_source(t)
-      SHARED_SCALES.fetch([path, t.name]) { SHARED_SCALES[[path, t.name]] = Weights.shared_q4k_scales?(path, t) }
+      return false unless t.type == 'Q4_K' && weight_model(t).recode?
+      return true if (t.dims[0] % 256).zero? && (t.dims[1] % 32).zero?
+      raise Weights::RecodeError.new(weight_model(t).path, t, "its size is #{t.dims.join('x')}")
     end
 
-    def weight_source(_tensor) = @model.path
+    # The model that a matrix comes from.
+    def weight_model(_tensor) = @model
 
     def weight_row_bytes(t, expand)
       raise "unsupported weight format #{t.type} in #{t.name}" if expand

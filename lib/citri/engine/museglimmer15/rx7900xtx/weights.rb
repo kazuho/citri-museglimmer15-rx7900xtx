@@ -4,6 +4,14 @@ require_relative 'native'
 
 class Citri::Engine::MuseGlimmer15::RX7900XTX
   module Weights
+    # A Q4_K matrix that cannot be recoded to :strips.
+    class RecodeError < ArgumentError
+      def initialize(path, tensor, reason)
+        super("#{tensor.name} of #{path} cannot be recoded: #{reason}. The faster Q4_K kernels need one scale per 256 weights; " \
+              '--disable-recode runs a main model without them (drafters must be recodable)')
+      end
+    end
+
     def self.row_size(t)
       ggml_row_size(GGUF::TYPES.index(t.type), t.dims.first)
     end
@@ -43,6 +51,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
           raise "invalid compact tile for #{tensor.name}" unless status.zero?
         elsif tile_words == :strips
           status = row_strips(data, dest + start*strip_row_size(tensor), cols, count)
+          raise RecodeError.new(io.path, tensor, 'its scales differ within 256 weights') if status == -2
           raise "invalid row strips for #{tensor.name}" unless status.zero?
         elsif expand
           convert.call(data, floats, count * cols)
@@ -50,34 +59,6 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         else
           dest[start * stride, data.bytesize] = data
         end
-      end
-    end
-
-    # Loads a tensor as BF16 rows, converting other types (unsloth's Q8_0
-    # drafter quantizes the selector tables that Meta's keeps in BF16).
-    def self.load_bf16(io, tensor, dest)
-      return load(io, tensor, dest, false) if tensor.type == 'BF16'
-      io.seek(tensor.offset)
-      cols = tensor.dims.first
-      rows = tensor.dims.drop(1).reduce(1, :*)
-      chunk = [1, 524288 / cols].max
-      convert = decoder(tensor)
-      floats = "\0" * (chunk * cols * 4)
-      buffer = String.new(encoding: Encoding::BINARY)
-      (0...rows).step(chunk) do |start|
-        count = [chunk, rows - start].min
-        convert.call(read_exact(io, count * row_size(tensor), buffer), floats, count * cols)
-        ggml_fp32_to_bf16_row(floats, dest + start * cols * 2, count * cols)
-      end
-    end
-
-    def self.shared_q4k_scales?(path, tensor)
-      size = File.size(path)
-      mapping = File.open(path, 'rb') { |io| map_weights(io.fileno, size) }
-      begin
-        q4k_uniform(mapping + tensor.offset, tensor.dims.reduce(1, :*) / 256)
-      ensure
-        unmap_weights(mapping)
       end
     end
 

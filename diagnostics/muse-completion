@@ -25,7 +25,7 @@ limit = Integer(limit)
 dump = ENV['CITRI_LOGITS'] && File.open(ENV['CITRI_LOGITS'], 'wb')
 dump_from = Integer(ENV.fetch('CITRI_LOGITS_FROM', 0))
 start = clock
-model = Citri::Engine::MuseGlimmer15::RX7900XTX::GGUF.new(path)
+model = Citri::Engine::MuseGlimmer15::RX7900XTX::GGUF.new(path, recode: ENV['DISABLE_RECODE'] != '1')
 abort 'expected muse-glimmer' unless model.metadata['general.architecture'] == 'muse-glimmer'
 vocab = Citri::Engine::MuseGlimmer15::RX7900XTX::Vocab.open(path)
 rows = Citri::Engine::MuseGlimmer15::RX7900XTX::Weights::MappedRows.new(path, model.tensors.fetch('token_embd.weight'))

@@ -7,8 +7,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     SIZES = [1, 1, 2, 2, 4, 4, 4, 1, nil, nil, 8, 8, 8].freeze
     attr_reader :tensors, :metadata, :path, :directory_end, :data_offset
 
-    def initialize(path)
-      @path = path
+    # recode: whether the engine stores Q4_K matrices in its own format
+    # (MuseGlimmer#strips?), which not every file can be recoded to.
+    def initialize(path, recode: true)
+      @path, @recode = path, recode
       @metadata = {}
       @tensors = {}
       File.open(path, 'rb') do |file|
@@ -34,6 +36,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         @tensors.each_value { |t| t.offset += base }
       end
     end
+
+    def recode? = @recode
 
     private
 
