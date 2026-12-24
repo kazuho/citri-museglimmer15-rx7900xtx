@@ -28,12 +28,12 @@ The README's figures: each fresh process read one of Strata's frozen 65,024-toke
 
 | Workload | Prefill | Decode | Prefill (DFlash2) | Decode (DFlash2) | Tokens per round |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| English | 1,328 | 48.51 ± 0.06 | 1,304 | 127.6 ± 10.9 | 3.44 |
-| Python | 1,301 | 48.47 ± 0.05 | 1,311 | 148.6 ± 13.3 | 4.10 |
+| English | 1,335 | 50.00 ± 0.10 | 1,321 | 135.5 ± 11.6 | 3.44 |
+| Python | 1,331 | 49.98 ± 0.06 | 1,332 | 158.1 ± 14.2 | 4.10 |
 
-DFlash2's rate depends on how predictable the text is: single runs ranged from about 125 to 176 tokens/s on Python. The mean of 20 has a standard error of about 2%. To judge a smaller change, compare the drafting rules on the same rounds.
+DFlash2's rate depends on how predictable the text is: when the Python mean was 148.6, single runs ranged from about 125 to 176 tokens/s. The mean of 20 has a standard error of about 2%. To judge a smaller change, compare the drafting rules on the same rounds.
 
-Earlier versions of this table gave one greedy run each, 142.65 on Python for release 0.3.4. That release measures 118.7 ± 9.9 here, so this table's 148.6 is a gain of 25%. The steps, on Python and English: 129.3 and 108.5 with long rounds (`4520f90`), 133.8 and 109.4 with the attention of `3024677`, 142.2 and 116.2 with weights stored in 132-word tiles (the same rounds as `3024677`), 144.8 and 124.6 with the row strips of `89e5766`, which replaced those tiles, and 148.6 and 127.6 with the three changes of "Waits in verification" below (the same rounds as the strips, 3% shorter). The strips round differently, so their runs drew other texts: a round takes 28.3 and 27.6 ms, from 29.8 and 29.3 (5 and 6% less), and the rest of the difference is the texts'. Prefill varies by about 3% between sessions; alternating runs of the last changes did not differ (1,315 tokens/s). Over ten variations of the prompt's last words, 0.3.4 decoded greedily at 128.0 ± 9.4 (118 to 142, the unchanged prompt being the fastest) and at 121.0 ± 10.7 at temperature 1.
+Earlier versions of this table gave one greedy run each, 142.65 on Python for release 0.3.4. That release measures 118.7 ± 9.9 here, so this table's 158.1 is a gain of 33%. The steps, on Python and English: 129.3 and 108.5 with long rounds (`4520f90`), 133.8 and 109.4 with the attention of `3024677`, 142.2 and 116.2 with weights stored in 132-word tiles (the same rounds as `3024677`), 144.8 and 124.6 with the row strips of `89e5766`, which replaced those tiles, 148.6 and 127.6 with the three changes of "Waits in verification" below, and 158.1 and 135.5 with those of "Waits in the drafter, the CPU and full attention" (the same rounds as the strips, 3 and then 8% shorter). The strips round differently, so their runs drew other texts: a round takes 28.3 and 27.6 ms, from 29.8 and 29.3 (5 and 6% less), and the rest of the difference is the texts'. Prefill varies by about 3% between sessions; of these changes only `79d6416` altered it, from 1,307 to 1,341 tokens/s in alternating runs. Over ten variations of the prompt's last words, 0.3.4 decoded greedily at 128.0 ± 9.4 (118 to 142, the unchanged prompt being the fastest) and at 121.0 ± 10.7 at temperature 1.
 
 `bin/citri-bench` runs the server's engine with one checkpoint, at the prompt's end; the server saves others for later turns, and its prefill reads 2 to 3% lower.
 
@@ -182,6 +182,32 @@ Tried without gain:
 - Starting a projection beside the step that prepares its input, with its first weights in registers and a bounded wait for a flag: 23.0 ms for eight rows, 22.6 with less frequent polling. It worked, but the waiting waves slow the step they wait for, and Vulkan does not guarantee such a wait ends.
 - Reading the next projection's weights into the cache during the small steps (plain decode): 19.15 ms from 19.20 at best, and slower with more than 0.2 GB per token.
 - `muse_rows`' load pattern in the sixteen-row kernel (32 rows per workgroup, each wave loading 4 KiB of one group): 22.81 ms from 22.49 with 16 waves, 22.88 with 8.
+
+### Waits in the drafter, the CPU and full attention
+
+Four more changes, all bit-identical:
+
+- `969a8a9` and `d256fde`: the drafter norms its rows in one step, skips quantizations that nothing reads, and runs independent K/V steps together. Alone on a cool card, a draft takes 3.49 ms instead of 3.65.
+- `0b79aad`: the CPU polls for the end of drafts, verifications and single tokens. Waiting for the interrupt let the core enter its deepest idle state, which took 0.3 to 0.4 ms to leave (C3 on a Ryzen 7 5700G), at least twice a round.
+- `79d6416`: full attention loads the codes of its next 32 positions beside the matrices of the current ones, and spreads the unpacking evenly over its waves. At 59,000 positions a layer takes 0.166 ms instead of 0.183 for eight rows, and 9.09 instead of 10.16 for a prompt batch.
+
+How to wait, on the Python prompt with DFlash2, before `79d6416`:
+
+| Wait | Decode | CPU time, prefill and 20 runs |
+| --- | ---: | ---: |
+| blocking, as before | 149.4 tokens/s | 32 s |
+| naps of 0.2 ms, then polling from 1 ms before the last run's duration | 155.4 | 37 s |
+| polling (the engine's) | 156.3 | 64 s |
+
+Plain decoding gains 3% from polling (48.4 to 49.9 tokens/s). Prompt batches still block: they take about 390 ms each, and polling them measured 1,307 tokens/s against 1,306.
+
+What full attention at 59,000 positions still costs an eight-row verification is 1.54 ms over the 13 layers, about 0.8 of it matrix instructions at the power-limited clock. Loading their operands from shared memory adds about 0.4: in wave32, ACO loads each row of a tile in two lanes, 1 KiB per tile.
+
+Tried without gain:
+
+- Full attention: two staging buffers, so that a step needs one barrier; 36 or 72 splits instead of 48; operands loaded one to four tiles ahead.
+- Sliding-window attention: loading the next slots ahead (22.42 ms from 22.19 for the whole verification).
+- Reading the next projection's weights beside full attention: 22.24 ms from 22.14 at best.
 
 ### Roofline
 

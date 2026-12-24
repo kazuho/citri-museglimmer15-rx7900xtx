@@ -1,13 +1,13 @@
 # Citri for Muse Glimmer 1.5
 
-Citri runs Meta's Muse Glimmer 1.5 30B in INT4 (15.69 GB) on one RX 7900 XTX or XT, with Meta's DFlash2 drafter and the model's vision projector. On an RX 7900 XTX, on [Strata's frozen prompts](benchmark-muse-glimmer.md#stratas-frozen-prompts) it decoded **149 tokens/s** with DFlash2 on Python and **128** on English, on average over 20 sampled answers.
+Citri runs Meta's Muse Glimmer 1.5 30B in INT4 (15.69 GB) on one RX 7900 XTX or XT, with Meta's DFlash2 drafter and the model's vision projector. On an RX 7900 XTX, on [Strata's frozen prompts](benchmark-muse-glimmer.md#stratas-frozen-prompts) it decoded **158 tokens/s** with DFlash2 on Python and **136** on English, on average over 20 sampled answers.
 
 Throughput in tokens/s with the frozen 65,024-token prompts (59,253 Muse Glimmer tokens) in the default 256K window. Decode is the mean over runs at temperature 1 with different seeds (± standard deviation): DFlash2's speed depends on the text.
 
 | Workload | Prefill | Decode | Prefill (DFlash2) | Decode (DFlash2) |
 | --- | ---: | ---: | ---: | ---: |
-| English | 1,331 | 48.0 | 1,318 | 124.6 ± 10.6 |
-| Python | 1,342 | 48.0 | 1,322 | 144.8 ± 12.8 |
+| English | 1,335 | 50.0 | 1,321 | 135.5 ± 11.6 |
+| Python | 1,331 | 50.0 | 1,332 | 158.1 ± 14.2 |
 
 [Benchmarks](benchmark-muse-glimmer.md#stratas-frozen-prompts) · [DFlash2](benchmark-muse-glimmer.md#muse-glimmer-15-dflash2-on-the-rx-7900-xtx) · [Prefill](benchmark-muse-glimmer.md#muse-glimmer-15-prefill-on-the-rx-7900-xtx) · [Server](benchmark-muse-glimmer.md#the-server)
 
