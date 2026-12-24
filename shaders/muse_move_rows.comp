@@ -1,0 +1,36 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+// After a verification whose accepted rows branch off: moves their K/V, or
+// their feature rows, to where a run without branches has them. At moves:
+// the number of moves, the run's first position, then a source and a
+// destination row for each, ascending, none below its destination, so that
+// a thread can move its value of all of them in order.
+layout(local_size_x=64) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(binding=0,std430) buffer HalfArena { float16_t halves[]; };
+// at: the cache or the rows; size: values (words, or FP16 in a ring) of a
+// row; ring: a sliding-window cache's slots; kind: see place().
+layout(push_constant) uniform Params { uint moves,at,size,ring,kind; } p;
+#define FEATURES 0
+#define FULL 1
+#define RING_KEYS 2
+#define RING_VALUES 3
+
+uint place(uint row,uint i) {
+    if(p.kind==FEATURES) return p.at+row*p.size+i;
+    uint slot=w[p.moves+1]+row;
+    if(p.kind==FULL) return p.at+slot*p.size+i;
+    slot%=p.ring;
+    return 2*p.at+(p.kind==RING_KEYS ? slot*p.size+i : ((slot/16)*p.size+i)*16+slot%16);
+}
+
+void main() {
+    uint i=gl_GlobalInvocationID.x, count=w[p.moves];
+    if(i>=p.size) return;
+    for(uint m=0;m<count;m++) {
+        uint from=place(w[p.moves+2+2*m],i), to=place(w[p.moves+3+2*m],i);
+        if(p.kind<RING_KEYS) w[to]=w[from];
+        else halves[to]=halves[from];
+    }
+}

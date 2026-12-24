@@ -152,13 +152,23 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         pos = v.position
         t = clock.call
         fits = [width, 8].find { |w| w <= width && pos+w <= capacity }
-        proposals = fits ? DFlash2.propose(d, pos, anchor, fits, sampling, draft_rng, min_survival) : []
+        lattice = nil
+        proposals = fits ? DFlash2.propose(d, pos, anchor, fits, sampling, draft_rng, min_survival) { |raw| lattice = raw } : []
+        ids, parents = proposals.map(&:first), nil
+        # Penalties count the tokens before each row, for a chain of rows.
+        ids, parents = DFlash2.branch(lattice, proposals, sampling, fits > 8) if fits && !sampling.penalties?
         elapsed[:draft] += clock.call-t
         t = clock.call
-        rows = v.verify([anchor]+proposals.map(&:first))
+        rows = v.verify([anchor]+ids, parents: parents)
         elapsed[:verify_run] += clock.call-t
-        good, next_id, sampling = DFlash2.accept(proposals, rows, sampling, rng)
-        v.commit(1+good)
+        good, next_id, sampling = DFlash2.accept(proposals, rows.first(1+proposals.size), sampling, rng)
+        path = (1..good).to_a
+        if parents
+          more, next_id, sampling = DFlash2.follow(ids, parents, rows, good, next_id, sampling, rng)
+          path += more
+        end
+        v.commit([0]+path)
+        good = path.size
         t = clock.call
         d.inject(pos, 0, 1+good, defer: true)
         elapsed[:features] += clock.call-t
@@ -170,8 +180,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
           end
         end
         accepted += good
-        proposed += proposals.size
-        proposals.first(good).each { |id, _| live = emit.call(id); break unless live }
+        proposed += ids.size
+        path.each { |row| live = emit.call(ids[row-1]); break unless live }
         anchor = next_id
         live = emit.call(anchor) if live
       end

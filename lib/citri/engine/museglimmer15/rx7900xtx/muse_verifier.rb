@@ -11,6 +11,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   # positions past the window for that.
   class MuseVerifierGraph < MuseGlimmer
     WIDTH_MODES = {2=>2, 3=>16, 4=>3, 5=>17, 6=>18, 7=>19, 8=>4, 16=>20}.freeze
+    # Moves the accepted rows of a verification that branched (muse_move_rows).
+    MOVE_MODE = 5
     attr_reader :tap
 
     def verification_times(ctx, width) = prompt_times(ctx, *@verify.fetch(width))
@@ -99,18 +101,37 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def rope_position = @rope ||= alloc(1)
     def seen_rows = @seen ||= alloc(1)
     def branch_words = @batch <= 16 ? [rope_position, seen_rows] : []
-    def extra_inputs = super + [@rope, @seen].compact.map { |words| [words, 1] }
-    public def branch_inputs = [@rope, @seen]
+    def moves = @moves ||= alloc(4)
+    def extra_inputs = super + [[@rope, 1], [@seen, 1], [@moves, 4]].select(&:first)
+    public def branch_inputs = [@rope, @seen, @moves]
 
     def attention(x)
       seen_rows
+      moves
       super
+    end
+
+    def write_attention_cache(vec, blocks, ring, value: false)
+      super.tap do |cache|
+        (@row_caches ||= []) << (ring.zero? ? [cache, blocks*5, 0, 1] : [cache, blocks*32, ring, value ? 3 : 2])
+      end
+    end
+
+    def record_moves(ctx)
+      Compute.check(Compute.begin_extra(ctx, MOVE_MODE-2))
+      Compute.inputs(ctx, [[@moves*4, 4*16*4]])
+      rows = @row_caches + (@tap ? [[@tap, meta('embedding_length'), 0, 0]] : [])
+      rows.each_with_index do |(at, size, ring, kind), i|
+        params = [@moves, at, size, ring, kind].pack('L*').ljust(64, "\0")
+        record_grid(ctx, @move_kernel, params, (size+63)/64, 1, i < rows.size-1)
+      end
+      Compute.check(Compute.finish(ctx))
     end
 
     def relocate_extra_inputs(resolve)
       super
       @tap = resolve.call(@tap) if @tap
-      @rope, @seen = [@rope, @seen].map { |words| words && resolve.call(words) }
+      @rope, @seen, @moves = [@rope, @seen, @moves].map { |words| words && resolve.call(words) }
     end
 
     # The prefill schedule's own workspace and parameters (words first...last),
@@ -119,6 +140,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     def build_prompt_schedule
       widest = @batch
+      @move_kernel = prompt_kernel('muse_move_rows') if @moves
       super
       @prefill_span = @last_prompt_span
       main = [@prompt_base, @prompt_params, @prompt_dispatches]
@@ -176,6 +198,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         Compute.output(ctx, @output*4, width*@output_size*4) if readback
         Compute.check(Compute.finish(ctx))
       end
+      record_moves(ctx) if @moves
     end
   end
 
@@ -349,18 +372,33 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       rows
     end
 
-    def commit(count)
+    # Keeps the last verification's first count rows, or the rows of an array,
+    # which starts with the anchor's and follows a branch. Those rows' K/V and
+    # features then lie as a run of theirs alone would have left them.
+    def commit(rows)
+      rows = (0...rows).to_a if rows.is_a?(Integer)
       position, ids = @pending
-      raise RangeError, 'invalid accepted prefix' unless count.between?(1, ids.size)
-      @position = position + count
-      @history = (@history + ids.first(count)).last(Sampling::HISTORY) if @history
-      @tokens&.concat(ids.first(count))
+      unless rows.first == 0 && rows.last < ids.size && rows.each_cons(2).all? { |a, b| a < b }
+        raise RangeError, 'invalid accepted rows'
+      end
+      moves = rows.each_with_index.reject { |from, to| from == to }
+      move_rows(position, moves) unless moves.empty?
+      kept = ids.values_at(*rows)
+      @position = position + rows.size
+      @history = (@history + kept).last(Sampling::HISTORY) if @history
+      @tokens&.concat(kept)
       @pending = nil
     end
 
     private
 
     def plain(ids) = ids.map { |id| id.negative? ? @image_token : id }
+
+    def move_rows(position, moves)
+      words = [moves.size, position, *moves.flatten].pack('L<*')
+      @active[0...-1].each { |g, _, arena| arena[g.branch_inputs.last*4, words.bytesize] = words }
+      Compute.check(Compute.run_chain(@chain, @active.size-1, MuseVerifierGraph::MOVE_MODE, true))
+    end
 
     # The rows a run's rows see, as bits; only runs of up to 16 rows read them.
     def chain_words(count, pad)

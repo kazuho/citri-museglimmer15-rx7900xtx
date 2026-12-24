@@ -71,6 +71,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     def self.propose(handle,pos,anchor,width,sampling,rng,min_survival,adaptive=nil)
       raw = handle.lattice(pos,anchor)
+      yield raw if block_given?
       predecessor = 0
       scored = 0 # the block's rows before raw's first
       survival = 1.0
@@ -103,6 +104,74 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         sampling = sampling.after_token(id)
       end
       adaptive ? proposals.first(adaptive.choose(confidences,min_survival)) : proposals
+    end
+
+    # Rows left empty by the drawn proposals hold branches: other paths
+    # through the lattice, the likeliest first. Sixteen rows cost more than
+    # eight, which pays from about one more expected token.
+    WIDE_GAIN = 1.0
+    MIN_BRANCH = 1e-3
+
+    # The drawn proposals followed by branches, up to seven tokens or with
+    # wide fifteen, and each row's parent, row 0 being the anchor's: [ids,
+    # parents]. raw: the lattice rows the proposals were drawn from. The
+    # choice of branches does not touch the output's distribution: a branch
+    # is only followed where the token already drawn from the target is its.
+    def self.branch(raw,proposals,sampling,wide)
+      ids = proposals.map(&:first)
+      parents = [nil,*0...ids.size]
+      return [ids,parents] if ids.size >= 7
+      rows = raw.bytesize/1088
+      candidates = rows.times.map { |i| raw.byteslice(i*1088,64).unpack('e16').map(&:to_i) }
+      temp = sampling.temperature.zero? ? 1.0 : sampling.temperature
+      # A node's next tokens, likeliest first, as [candidate index, chance].
+      ranked = lambda do |depth,predecessor|
+        logits = raw.byteslice(depth*1088+64*(1+predecessor),64).unpack('e16')
+        peak = logits.max
+        weights = logits.map { |v| Math.exp((v-peak)/temp) }
+        total = weights.sum
+        weights.each_with_index.sort_by { |w,_| -w }.map { |w,k| [k,w/total] }
+      end
+      # Open choices: [chance of the path, parent row, depth, siblings, rank].
+      open = []
+      choose = lambda do |chance,parent,depth,siblings,rank|
+        next unless rank < siblings.size
+        p = chance*siblings[rank].last
+        open << [p,chance,parent,depth,siblings,rank] if p > MIN_BRANCH
+      end
+      choose.(1.0,0,0,ranked.(0,0),0)
+      gain = 0.0
+      room = wide ? 15 : 7
+      while ids.size < room && (best = open.max_by(&:first))
+        open.delete_at(open.index { |o| o.equal?(best) })
+        p,chance,parent,depth,siblings,rank = best
+        choose.(chance,parent,depth,siblings,rank+1)
+        k, = siblings[rank]
+        id = candidates[depth][k]
+        if parent == depth && proposals[depth]&.first == id
+          row = depth+1 # drawn already
+        else
+          gain += p if ids.size >= 7
+          ids << id
+          parents << parent
+          row = ids.size
+        end
+        choose.(p,row,depth+1,ranked.(depth+1,k),0) if depth+1 < rows
+      end
+      return [ids,parents] if ids.size <= 7 || gain >= WIDE_GAIN
+      [ids.first(7),parents.first(8)]
+    end
+
+    # From row, whose next token id was drawn from the target, along the
+    # branches: the rows accepted and the token after them.
+    def self.follow(ids,parents,rows,row,id,sampling,rng)
+      path = []
+      while (row = (1..ids.size).find { |r| parents[r] == row && ids[r-1] == id })
+        path << row
+        sampling = sampling.after_token(id)
+        id = sampling.sample(rows[row],rng)
+      end
+      [path,id,sampling]
     end
 
     # Return accepted draft tokens plus one correction (or bonus) drawn from
