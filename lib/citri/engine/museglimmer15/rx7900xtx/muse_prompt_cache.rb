@@ -256,9 +256,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       window = self.window
       # Everything before this suffix falls out of the drafter's sliding window.
       @drafter.rewind(nil) if @drafter && stop-pos > window
-      # A checkpoint at the stop holds the drafter's window. When the cache
-      # has no room for one (--cache-size 0), only decode needs the window.
-      tail = (state_bytes > @budget ? ids.size-1 : stop)-(window || 0)
+      # A checkpoint at the stop holds the drafter's window. Where the cache
+      # will keep none (or has no room, --cache-size 0), only decode needs it.
+      kept = state_bytes <= @budget && checkpoint_plan[stop]
+      tail = (kept ? stop : ids.size-1)-(window || 0)
       @target.prefill(ids.slice(pos, stop-pos), tails: true) do |first, n|
         begin
           timings&.advance_prompt(n)

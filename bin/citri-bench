@@ -20,8 +20,9 @@ parser = OptionParser.new do |o|
   o.banner = 'Usage: bin/citri-bench ordinary|dflash|llama [options], or bin/citri-bench memory [--cu-split | --wave32 --defer-neighbors]'
   o.separator '  ordinary and dflash run the engine that the server runs; llama runs llama.cpp on the same model (rake reference).'
   o.on('--context-size N', Integer, 'Context capacity in tokens (default 262144)') { |v| options[:context_size] = v }
-  o.on('--seed N', Integer, 'Sampling seed (default 42)') { |v| options[:seed] = v }
-  o.on('--temperature N', Float, 'Sampling temperature (default 0 for english and python, else the GGUF default)') { |v| options[:temperature] = v }
+  o.on('--runs N', Integer, 'Times to decode after one prefill, each with the next seed (default for english and python: 20 with dflash, 3 with ordinary; else 1)') { |v| options[:runs] = v }
+  o.on('--seed N', Integer, 'Sampling seed of the first run (default 1)') { |v| options[:seed] = v }
+  o.on('--temperature N', Float, 'Sampling temperature (default from the GGUF, 1.0; 0 for greedy)') { |v| options[:temperature] = v }
   o.on('--top-p P', Float, 'Nucleus probability (default from the GGUF)') { |v| options[:top_p] = v }
   o.on('--top-k K', Integer, 'Candidate count (default from the GGUF)') { |v| options[:top_k] = v }
   o.on('--model FILE', 'Target GGUF (default: the meta:int4 preset from the Hugging Face cache)') { |v| options[:model] = File.expand_path(v) }
@@ -51,8 +52,13 @@ abort '--draft and --profile require dflash' if mode != 'dflash' && (options[:dr
 abort '--batch requires llama' if mode != 'llama' && options[:batch]
 context_size = options.fetch(:context_size, 262_144)
 abort '--context-size must be positive' unless context_size.positive?
-temperature = options.fetch(:temperature, frozen ? 0 : nil)
-seed = options.fetch(:seed, 42)
+temperature = options[:temperature]
+seed = options.fetch(:seed, 1)
+# Greedy runs would all be the same.
+runs = options.fetch(:runs, frozen && temperature != 0 ? {'dflash' => 20, 'ordinary' => 3}.fetch(mode, 1) : 1)
+abort '--runs must be positive' unless runs.positive?
+abort '--runs is for ordinary and dflash' if mode == 'llama' && runs > 1
+abort '--expect compares one run' if options[:expect] && runs > 1
 limit = options.fetch(:limit, 256)
 
 # The citri core is the installed gem, or the one on RUBYLIB.
@@ -136,15 +142,22 @@ else
   Muse::MuseDFlash.singleton_class.prepend(Module.new do
     define_method(:decode) { |*args, &emit| rounds = super(*args, &emit) }
   end)
-  request = {prompt: prompt, max_tokens: limit, seed: seed, temperature: temperature, top_p: options[:top_p], top_k: options[:top_k],
-             min_p: 0, presence_penalty: 0, repetition_penalty: 1, cache_prompt: false}.compact
+  # One checkpoint, at the prompt's end, to decode from again: others would
+  # only slow prefill.
+  Muse::MusePromptCache.prepend(Module.new { private def checkpoint_plan = {@checkpoint_boundary => true} })
+  request = {prompt: prompt, max_tokens: limit, temperature: temperature, top_p: options[:top_p], top_k: options[:top_k],
+             min_p: 0, presence_penalty: 0, repetition_penalty: 1}.compact
   terminal = $stderr.dup
   $stderr.reopen(base+'.log', 'w') if base
   engine = nil
   begin
-    # No prompt cache: prefill then takes no checkpoints.
-    engine = Muse.new(model: options[:model], draft: draft || false, vision: false, context_size: context_size, cache_size: 0)
-    reply = Citri::LocalClient.new(engine).post('/v1/completions', request)
+    engine = Muse.new(model: options[:model], draft: draft || false, vision: false, context_size: context_size)
+    client = Citri::LocalClient.new(engine)
+    results = Array.new(runs) do |i|
+      rounds = nil
+      reply = client.post('/v1/completions', request.merge(seed: seed+i, cache_prompt: i.positive?))
+      [reply.dig('choices', 0, 'text'), reply.fetch('timings'), rounds]
+    end
   rescue StandardError => e
     warn e.full_message(highlight: false)
     terminal.puts "Benchmark failed. See #{base}.log" if base
@@ -152,19 +165,28 @@ else
   ensure
     engine&.close
   end
-  text = reply.dig('choices', 0, 'text')
+  texts = results.map(&:first)
+  text = runs == 1 ? texts.first : texts.each_with_index.map { |t, i| "=== seed #{seed+i}\n#{t}\n" }.join
   base ? File.binwrite(base+'.txt', text) : $stdout.puts(text)
-  t = reply.fetch('timings')
-  results = ['prompt eval %d tokens in %.3f s (%.1f tokens/s)' % [t['prompt_n'], t['prompt_ms']/1000, t['prompt_per_second']],
-             'decode %.2f emitted tokens/s after first token' % t['predicted_per_second']]
-  if rounds && rounds.first.positive?
-    count, emitted, proposed, accepted, elapsed = rounds
-    results << '%d rounds, %d/%d accepted, %.3f emitted tokens/round' % [count, accepted, proposed, (emitted-1).fdiv(count)]
-    elapsed.each { |step, seconds| results << '%.3f ms/round %s' % [seconds*1000/count, step] }
+  statistics = lambda do |values|
+    mean = values.sum.fdiv(values.size)
+    [mean, values.size > 1 ? Math.sqrt(values.sum { |v| (v-mean)**2 } / (values.size-1)) : 0.0]
   end
-  results.each { |line| warn line }
+  first = results.first[1]
+  lines = ['prompt eval %d tokens in %.3f s (%.1f tokens/s)' % [first['prompt_n'], first['prompt_ms']/1000, first['prompt_per_second']]]
+  results.each_with_index { |(_, t, _), i| warn 'seed %d: %d tokens, decode %.2f tokens/s' % [seed+i, t['predicted_n'], t['predicted_per_second']] }
+  # A run that ends at once has no rate.
+  rates = results.filter_map { |_, t, _| t['predicted_per_second'] if t['predicted_n'] > 1 }
+  lines << 'decode %.2f emitted tokens/s after first token' % statistics.(rates).first + (runs > 1 ? ' (mean of %d runs, standard deviation %.2f)' % [rates.size, statistics.(rates).last] : '') unless rates.empty?
+  rounds = results.filter_map(&:last).select { |r| r.first.positive? }
+  unless rounds.empty?
+    count, emitted, proposed, accepted = rounds.map { |r| r.first(4) }.transpose.map(&:sum)
+    lines << '%d rounds, %d/%d accepted, %.3f emitted tokens/round' % [count, accepted, proposed, (emitted-rounds.size).fdiv(count)]
+    rounds.first.last.each_key { |step| lines << '%.3f ms/round %s' % [rounds.sum { |r| r.last[step] }*1000/count, step] }
+  end
+  lines.each { |line| warn line }
   File.foreach(base+'.log', mode: 'rb') { |line| puts line if line.match?(/^(draft|verify \d+) GPU /) } if base
-  puts results if base
+  puts lines if base
 end
 
 if options[:expect]
