@@ -6,7 +6,8 @@
 # dispatches; prints the median time per dispatch of 21 runs after five warm-ups and the attention TFLOPS
 # (two products of 128 channels per visible key and query head).
 # FULL=1 times a full-attention layer instead: a 4-bit cache of every
-# position up to the batch's last, in splits of 8,192 slots.
+# position up to the batch's last, in splits of 8,192 slots, or, with
+# BATCH up to 16, in SPLITS splits of the written slots, as verification does.
 require_relative '../lib/citri/engine/museglimmer15/rx7900xtx/compute'
 vk = Citri::Engine::MuseGlimmer15::RX7900XTX::Compute
 start = Integer(ARGV.fetch(0, 10_000))
@@ -20,7 +21,11 @@ heads, kvheads, dim, ring, window = 32, 2, 128, 2560, 2048
 full = ENV['FULL'] == '1'
 if full
   slots, split = start+batch, 8192
-  splits = (slots+split-1)/split
+  if batch <= 16
+    split = 0
+  else
+    splits = (slots+split-1)/split
+  end
 end
 blocks = kvheads*dim/32
 layout = {}
@@ -56,13 +61,16 @@ vk.open(words*4, shader) do |ctx, arena|
              [layout[:q], layout[:k], layout[:v], layout[:partial], layout[:pos], heads, kvheads, splits, (ring+splits-1)/splits, ring, window, 0, batch, 0, 0, 0].pack('L16')
            end
   REPEATS = 20
-  REPEATS.times { vk.record_grid(ctx, 1, params, splits, (batch+15)/16, heads/waves) }
+  REPEATS.times { vk.record_grid(ctx, 1, params, splits, (batch+15)/16, heads/waves/(batch <= 8 ? 2 : 1)) }
+  vk.output(ctx, layout[:partial]*4, batch*heads*splits*(dim+2)*4) if ENV['DUMP']
   vk.check(vk.finish(ctx))
   times = 26.times.map do
     t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
     vk.check(vk.run_chain([ctx], 1, 0))
     (Process.clock_gettime(Process::CLOCK_MONOTONIC)-t)/REPEATS
   end.drop(5).sort
+  # DUMP=PATH writes the partials (float32) of the last run.
+  File.binwrite(ENV['DUMP'], arena[layout[:partial]*4, batch*heads*splits*(dim+2)*4]) if ENV['DUMP']
   median = times[times.size/2]
   flops = full ? batch*heads*(start+batch/2.0)*dim*4.0 : batch*heads*window*dim*4.0
   puts '%s: %.3f ms (quartiles %.3f, %.3f), %.1f TFLOPS' % [File.basename(shader, '.spv'), median*1000, times[times.size/4]*1000, times[3*times.size/4]*1000, flops/median/1e12]

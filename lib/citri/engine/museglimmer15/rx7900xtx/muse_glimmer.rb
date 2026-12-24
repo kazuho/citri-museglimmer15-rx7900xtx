@@ -403,10 +403,14 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     # Matrix prompt attention covers a sliding-window ring in one split and
     # a full cache in splits of FULL_SPLIT slots. Batches of up to 16 rows
-    # (verification, the drafter's block) split the cache about 16 ways, so
-    # that enough workgroups share the work; shorter ones pad to 16 rows.
+    # (verification, the drafter's block) split the cache SHORT_SPLITS ways,
+    # so that enough workgroups share the work; shorter ones pad to 16 rows.
+    # The RX 7900 XTX holds 144 of these workgroups at a time. A full cache
+    # gets 192 (96 for up to eight rows, whose workgroups take twice the
+    # heads): 32 splits left processors idle, and 72 cost more to merge.
     FULL_SPLIT = 8192
     SHORT_SPLITS = 32
+    SHORT_FULL_SPLITS = 48
     # A full cache longer than FULL_SPLITS fixed splits (262,144 positions)
     # splits the positions a batch has written instead, as short batches do:
     # fixed splits there would mostly be empty, and their partials would
@@ -417,7 +421,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
                                 (@capacity + FULL_SPLIT - 1) / FULL_SPLIT > FULL_SPLITS
     def prompt_split(args)
       positions = args[10].zero? ? @capacity : args[10]
-      return ((positions + SHORT_SPLITS - 1) / SHORT_SPLITS + 31) / 32 * 32 if @batch <= 16
+      short = args[10].zero? ? SHORT_FULL_SPLITS : SHORT_SPLITS
+      return ((positions + short - 1) / short + 31) / 32 * 32 if @batch <= 16
       return args[10] unless args[10].zero?
       matrix_prompt_attention? ? FULL_SPLIT : PROMPT_TILE
     end

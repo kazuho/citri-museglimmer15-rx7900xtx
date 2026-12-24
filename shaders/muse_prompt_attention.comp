@@ -50,7 +50,13 @@ layout(push_constant) uniform Params { uint q,k,v,partial,pos,heads,kvheads,spli
 #define KEY_STRIDE ((DIM+8)/2)
 #define VALUE_STRIDE ((KEYS+8)/2)
 #define VALUES (KEYS*KEY_STRIDE)
+#if defined(REGISTER_QUERIES) && defined(FULL_CACHE)
+// All waves' queries at once, sixteen columns each.
+#define STAGED_QUERIES
+shared uint staged[WAVES*16*DIM/2];
+#else
 shared uint staged[KEYS*KEY_STRIDE+DIM*VALUE_STRIDE];
+#endif
 shared float16_t layout_probe[256];
 
 uint last, last_slot, last_ring_slot, wrap_base;
@@ -168,7 +174,22 @@ void main() {
     barrier();
 
     MAT(float16_t,gl_MatrixUseB) query[8];
-#ifdef REGISTER_QUERIES
+#ifdef STAGED_QUERIES
+    // Short batches over a full cache: queries built in registers stay there
+    // twice through the chunk loop (elements and operands), which spilled and
+    // left five waves per SIMD. One barrier costs less.
+    {
+        uint dst=wave*16*DIM/2, pairs[32];
+        [[unroll]] for(uint k=0;k<32;k++) {
+            uint i=lane+32*k, c=i/(DIM/2), token=min(token0+c%span,p.batch-1);
+            uint at=p.q+(token*p.heads+(gl_WorkGroupID.z*WAVES+wave)*pair+c/span)*DIM+2*(i%(DIM/2));
+            pairs[k]=packFloat2x16(f16vec2(uintBitsToFloat(w[at]),uintBitsToFloat(w[at+1])));
+        }
+        [[unroll]] for(uint k=0;k<32;k++) staged[dst+lane+32*k]=pairs[k];
+        barrier();
+        [[unroll]] for(uint d=0;d<8;d++) coopMatLoad(query[d],staged,dst+8*d,DIM/2,gl_CooperativeMatrixLayoutColumnMajor);
+    }
+#elif defined(REGISTER_QUERIES)
     // Short batches: Q^T as eight B operands (channels by tokens) built in
     // registers, without barriers. B element e of lane l is channel 16d+e
     // of token l%16 (more registers than prompt batches can spare).
@@ -274,8 +295,19 @@ void main() {
             float f=next==-1.0/0.0 || s[t][i]==-1.0/0.0 ? 0.0 : exp(s[t][i]-next);
             total+=f;
             float other=subgroupShuffleXor(f,16);
+#if defined(FULL_CACHE) && !defined(REGISTER_QUERIES)
+            // Prompt batches over a full cache: inserting pairs, as below,
+            // fits a sixth wave per SIMD and is faster alone, but a prompt of
+            // 20,000 tokens prefilled 3% slower with it.
             pt[t][2*i+half_row]=float16_t(f);
             pt[t][2*i+1-half_row]=float16_t(other);
+#else
+            // Elements 2i and 2i+1 share a register: insert them as a pair,
+            // or ACO keeps sixteen more registers live, too many for six waves.
+            f16vec2 two=unpackFloat2x16(packFloat2x16(f16vec2(half_row==0 ? f : other,half_row==0 ? other : f)));
+            pt[t][2*i]=two.x;
+            pt[t][2*i+1]=two.y;
+#endif
         }
         sum=sum*factor+total+subgroupShuffleXor(total,16);
         mx=next;
