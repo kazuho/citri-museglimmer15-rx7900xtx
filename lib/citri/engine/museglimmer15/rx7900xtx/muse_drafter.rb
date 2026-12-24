@@ -215,6 +215,23 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @inject_last = @dispatches.last
     end
 
+    # Op 0 in one workgroup per row (muse_norm), with the same results.
+    def norm(x, name, dim, heads = 1)
+      raise ArgumentError, "unsupported norm width #{dim}" unless heads == 1 && dim == @emb && (dim % 64).zero? && dim <= 8192
+      out = alloc(dim)
+      direct('muse_norm', [x, weight(name + '.weight').first, out, dim, @eps], 1, BLOCK)
+      out
+    end
+
+    # muse_verify_f16 reads the BF16 matrices' FP32 inputs, which need no
+    # quantization.
+    def matrix(name, x)
+      return super unless weight(name + '.weight')[1].type == 'BF16'
+      raise "#{name}'s input is quantized for another matrix" if @quantized.key?(x)
+      @quantized[x] = x
+      super.tap { @quantized.delete(x) }
+    end
+
     def convolution(x, dynamic, side, residual = 0)
       y = alloc(@emb)
       record(0, (@emb+63)/64, 24, x, dynamic, weight(@conv_base).first, y, side, residual, @emb, meta('conv_group_size'))

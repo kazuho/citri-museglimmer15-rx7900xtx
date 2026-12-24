@@ -1,0 +1,47 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+// The drafter's RMS norm of one token's row with its weight, FP32 to FP32:
+// decode.comp's op 0 with all elements loading at once, in one workgroup of
+// 1,024 threads, where op 0's 64 wait for memory 26 times. The squares add
+// up in op 0's order (64 lanes sum elements lane, lane+64, ..., then its
+// sum64 tree, which a wave64's XOR butterfly reproduces), so the results
+// are the same.
+layout(local_size_x=1024) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+// width: a multiple of 64, at most 8,192. Rows of x and y are width apart.
+layout(push_constant) uniform Params { uint x,weight,y,width,eps; } p;
+#define MAX_PARTS 8
+shared float elements[1024*MAX_PARTS];
+shared float inverse;
+
+void main() {
+    uint tid=gl_LocalInvocationIndex, row=gl_WorkGroupID.y*p.width;
+    float x[MAX_PARTS], g[MAX_PARTS];
+    [[unroll]] for(uint k=0;k<MAX_PARTS;k++) {
+        uint i=min(1024*k+tid,p.width-1);
+        x[k]=uintBitsToFloat(w[p.x+row+i]);
+        g[k]=uintBitsToFloat(w[p.weight+i]);
+    }
+    [[unroll]] for(uint k=0;k<MAX_PARTS;k++) elements[1024*k+tid]=x[k];
+    barrier();
+    if(tid<64) {
+        // As op 0 writes it, so that both compile to the same rounding.
+        float total=0;
+        for(uint i=tid;i<p.width;i+=1024) {
+            float part[16];
+            [[unroll]] for(uint j=0;j<16;j++) part[j]=elements[i+64*j];
+            [[unroll]] for(uint j=0;j<16;j++) if(i+64*j<p.width) total+=part[j]*part[j];
+        }
+        [[unroll]] for(uint s=32;s>0;s/=2) total+=subgroupShuffleXor(total,s);
+        // Without wave64 the tree would differ: poison the output.
+        if(tid==0) inverse=gl_SubgroupSize==64 ? inversesqrt(total/float(p.width)+uintBitsToFloat(p.eps)) : uintBitsToFloat(0x7fc00000u);
+    }
+    barrier();
+    [[unroll]] for(uint k=0;k<MAX_PARTS;k++) {
+        uint i=1024*k+tid;
+        if(i>=p.width) break;
+        w[p.y+row+i]=floatBitsToUint(x[k]*inverse*g[k]);
+    }
+}
