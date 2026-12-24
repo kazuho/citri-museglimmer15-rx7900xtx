@@ -28,12 +28,12 @@ The README's figures: each fresh process read one of Strata's frozen 65,024-toke
 
 | Workload | Prefill | Decode | Prefill (DFlash2) | Decode (DFlash2) | Tokens per round |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| English | 1,331 | 48.01 ± 0.07 | 1,318 | 124.6 ± 10.6 | 3.44 |
-| Python | 1,342 | 48.04 ± 0.01 | 1,322 | 144.8 ± 12.8 | 4.10 |
+| English | 1,328 | 48.51 ± 0.06 | 1,304 | 127.6 ± 10.9 | 3.44 |
+| Python | 1,301 | 48.47 ± 0.05 | 1,311 | 148.6 ± 13.3 | 4.10 |
 
-DFlash2's rate depends on how predictable the text is: single runs ranged from 122 to 172 tokens/s on Python. The mean of 20 has a standard error of about 2%. To judge a smaller change, compare the drafting rules on the same rounds.
+DFlash2's rate depends on how predictable the text is: single runs ranged from about 125 to 176 tokens/s on Python. The mean of 20 has a standard error of about 2%. To judge a smaller change, compare the drafting rules on the same rounds.
 
-Earlier versions of this table gave one greedy run each, 142.65 on Python for release 0.3.4. That release measures 118.7 ± 9.9 here, so this table's 144.8 is a gain of 22%. The steps, on Python and English: 129.3 and 108.5 with long rounds (`4520f90`), 133.8 and 109.4 with the attention of `3024677`, 142.2 and 116.2 with weights stored in 132-word tiles (the same rounds as `3024677`), and 144.8 and 124.6 with the row strips of `89e5766`, which replaced those tiles. The strips round differently, so their runs drew other texts: a round takes 28.3 and 27.6 ms, from 29.8 and 29.3 (5 and 6% less), and the rest of the difference is the texts'. Over ten variations of the prompt's last words, 0.3.4 decoded greedily at 128.0 ± 9.4 (118 to 142, the unchanged prompt being the fastest) and at 121.0 ± 10.7 at temperature 1.
+Earlier versions of this table gave one greedy run each, 142.65 on Python for release 0.3.4. That release measures 118.7 ± 9.9 here, so this table's 148.6 is a gain of 25%. The steps, on Python and English: 129.3 and 108.5 with long rounds (`4520f90`), 133.8 and 109.4 with the attention of `3024677`, 142.2 and 116.2 with weights stored in 132-word tiles (the same rounds as `3024677`), 144.8 and 124.6 with the row strips of `89e5766`, which replaced those tiles, and 148.6 and 127.6 with the three changes of "Waits in verification" below (the same rounds as the strips, 3% shorter). The strips round differently, so their runs drew other texts: a round takes 28.3 and 27.6 ms, from 29.8 and 29.3 (5 and 6% less), and the rest of the difference is the texts'. Prefill varies by about 3% between sessions; alternating runs of the last changes did not differ (1,315 tokens/s). Over ten variations of the prompt's last words, 0.3.4 decoded greedily at 128.0 ± 9.4 (118 to 142, the unchanged prompt being the fastest) and at 121.0 ± 10.7 at temperature 1.
 
 `bin/citri-bench` runs the server's engine with one checkpoint, at the prompt's end; the server saves others for later turns, and its prefill reads 2 to 3% lower.
 
@@ -50,7 +50,7 @@ done
 
 ## The server
 
-At `b0b6620`, with the drafter, the projector and the default 262,144-token context, the server used 20.4 GiB of VRAM after startup and 22.1 GiB after its first image, when it allocates the image encoder. A short chat ("What is 17*23?") decoded at 200 tokens/s and an image question at 142, after a 473-token prefill in 425 ms. A question about a 93,008-token document (this file's predecessor, twice) prefilled at 1,152 tokens/s and decoded at 118: its answer took 154 tokens, with 116 of 219 drafted tokens accepted, where at `7253c99` it took 85 tokens at 148 tokens/s, so DFlash2's rate here follows the output. The follow-up turn reused 93,163 cached tokens, processed the new turn in 177 ms and decoded at 130 (138 at `7253c99`). At `7253c99`, a raw completion matched the CLI's greedy output byte for byte from a fresh session, from the cache, and after another session had parked it, with RAM and with file checkpoints; without the drafter it matched the CLI's plain decode.
+At `b0b6620` (for memory use since, see "Waits in verification"), with the drafter, the projector and the default 262,144-token context, the server used 20.4 GiB of VRAM after startup and 22.1 GiB after its first image, when it allocates the image encoder. A short chat ("What is 17*23?") decoded at 200 tokens/s and an image question at 142, after a 473-token prefill in 425 ms. A question about a 93,008-token document (this file's predecessor, twice) prefilled at 1,152 tokens/s and decoded at 118: its answer took 154 tokens, with 116 of 219 drafted tokens accepted, where at `7253c99` it took 85 tokens at 148 tokens/s, so DFlash2's rate here follows the output. The follow-up turn reused 93,163 cached tokens, processed the new turn in 177 ms and decoded at 130 (138 at `7253c99`). At `7253c99`, a raw completion matched the CLI's greedy output byte for byte from a fresh session, from the cache, and after another session had parked it, with RAM and with file checkpoints; without the drafter it matched the CLI's plain decode.
 
 ## Muse Glimmer 1.5 DFlash2 on the RX 7900 XTX
 
@@ -121,7 +121,7 @@ Measured with the compact tiles, before the strips: `muse_verify_int8` is above 
 - The card runs at its 327 W limit even with one row (2.83 GHz; eight rows 2.39, sixteen 2.50), so the clock does not explain the difference between them.
 - `v_dot4_i32_iu8` issues every other cycle on RDNA3 (1.53 G/s per SIMD, against 2.88 for `v_xad_u32`): the vector units reach about 75 T int8 ops/s, the matrix instructions 135. Sixteen rows need 50 to keep up with memory.
 - `4520f90` builds the A operand from whole words with `unpack8`. Byte by byte, ACO spent 17 `v_perm` on each 16x16 tile to rebuild registers that already held the bytes in order.
-- Shaders that use cooperative matrices are compiled for the Vulkan memory model, in which glslc marks every access to shared memory MakePointerAvailable or MakePointerVisible, and ACO then waits after each store. GLSL cannot turn this off. Removing the two flags from OpLoad, OpStore and OpCooperativeMatrixLoadKHR in the SPIR-V (NonPrivatePointer stays), and adding MakeAvailable and MakeVisible (0x6000) to the barriers' semantics instead, took sixteen rows from 26.3 to 25.7 ms with the same output, and `muse_matrix_int8` about 1% (near the noise). The build does not do this yet.
+- Shaders that use cooperative matrices are compiled for the Vulkan memory model, in which glslc marks every access to shared memory MakePointerAvailable or MakePointerVisible, and ACO then waits after each store. GLSL cannot turn this off. Removing the two flags from OpLoad, OpStore and OpCooperativeMatrixLoadKHR in the SPIR-V (NonPrivatePointer stays), and adding MakeAvailable and MakeVisible (0x6000) to the barriers' semantics instead, took sixteen rows from 26.3 to 25.7 ms with the same output, and `muse_matrix_int8` about 1% (near the noise). Since `d1f1204` a build step does this for the kernels of verification and the drafter's block (see "Waits in verification").
 
 Slower on `ffn_down`: vector dot products with decode's access pattern (0.130 to 0.146 ms); whole-line loads staged in shared memory as int8 (0.129 to 0.150) or as raw 4-bit words (0.167 to 0.193), up to five chunks ahead; `muse_matrix_int8`'s shape for 16 tokens (0.228); and 2, 4 or 16 waves per tile.
 
@@ -153,6 +153,35 @@ The activations' layout matters too. They were stored token by token, ten words 
 | 132-word tiles | together | 0.339 ± 0.002 ms | 0.342 ± 0.001 ms |
 
 In the engine the two together save 1.4 to 1.5 ms of an eight-row verification and 1.3 to 1.4 ms of a sixteen-row one. For eight rows, 0.286 ms is the time without the products.
+
+### Waits in verification
+
+What an eight- and a sixteen-row verification spend beside the weight loads, at 2,000 positions, found by replacing the projection kernels with variants of themselves (their outputs are then meaningless):
+
+| Projection kernels | 8 rows (`muse_rows8`) | 16 rows (`muse_verify_int8`) |
+| --- | ---: | ---: |
+| as in release 0.3.5 | 21.0 ms | 23.3 ms |
+| weight loads only | 19.8 ms | 21.3 ms |
+| arithmetic only, on made-up weights | 9.8 ms | 17.2 ms |
+
+Three changes since 0.3.5 remove waits. All leave the logits bit-identical:
+
+| Verification | 8 rows | 16 rows |
+| --- | ---: | ---: |
+| 0.3.5 | 21.08 ms | 23.31 ms |
+| `10f6b90`: the attention gate's projection runs beside attention, as only the merge after it reads the gate (up to 8 rows) | 20.87 ms | |
+| `e58e4d3`: eight layers per group instead of four | 20.66 ms | |
+| `d1f1204`: shared memory's visibility left to the barriers | 20.61 ms | 22.48 ms |
+
+Larger groups also need fewer workspaces: with the drafter, the projector and the default context, the server starts with 17.9 GiB of VRAM instead of 19.1. Thirteen layers per group gained little more. Prefill's kernels gain nothing from the third change and stay as compiled.
+
+With Mesa 26.2.4 the last two changes gain less: 21.24 ms from 21.41 for eight rows and 22.41 from 22.57 for sixteen, also bit-identically.
+
+Tried without gain:
+
+- Starting a projection beside the step that prepares its input, with its first weights in registers and a bounded wait for a flag: 23.0 ms for eight rows, 22.6 with less frequent polling. It worked, but the waiting waves slow the step they wait for, and Vulkan does not guarantee such a wait ends.
+- Reading the next projection's weights into the cache during the small steps (plain decode): 19.15 ms from 19.20 at best, and slower with more than 0.2 GB per token.
+- `muse_rows`' load pattern in the sixteen-row kernel (32 rows per workgroup, each wave loading 4 KiB of one group): 22.81 ms from 22.49 with 16 waves, 22.88 with 8.
 
 ### Roofline
 

@@ -1,6 +1,6 @@
 # Citri for Muse Glimmer 1.5
 
-Citri runs Meta's Muse Glimmer 1.5 30B in INT4 (15.69 GB) on one RX 7900 XTX or XT, with Meta's DFlash2 drafter and the model's vision projector. On an RX 7900 XTX, on [Strata's frozen prompts](benchmark-muse-glimmer.md#stratas-frozen-prompts) it decoded **145 tokens/s** with DFlash2 on Python and **125** on English, on average over 20 sampled answers.
+Citri runs Meta's Muse Glimmer 1.5 30B in INT4 (15.69 GB) on one RX 7900 XTX or XT, with Meta's DFlash2 drafter and the model's vision projector. On an RX 7900 XTX, on [Strata's frozen prompts](benchmark-muse-glimmer.md#stratas-frozen-prompts) it decoded **149 tokens/s** with DFlash2 on Python and **128** on English, on average over 20 sampled answers.
 
 Throughput in tokens/s with the frozen 65,024-token prompts (59,253 Muse Glimmer tokens) in the default 256K window. Decode is the mean over runs at temperature 1 with different seeds (± standard deviation): DFlash2's speed depends on the text.
 
@@ -30,7 +30,7 @@ The gem brings in the `citri` gem and fetches the llama.cpp commit it pins. `cit
 - DFlash2 speculative decoding and image input are on by default. `--disable-draft` and `--disable-vision` turn them off; `--draft FILE` and `--mmproj FILE` use local files.
 - `--listen 9000` or `--listen HOST:PORT` choose another address. Without `--listen`, the prompt on stdin is sent as one user message; the answer goes to stdout and the reasoning to stderr.
 - The server renders chats with the model's own template, returns its reasoning and tool calls, and keeps sessions in the prompt cache. If function calls sometimes come back as text, `--enable-tolerant-tool-calls` also accepts calls that differ from the template's format.
-- The default context is 262,144 tokens. With the drafter and the projector the server uses 19.1 GiB of VRAM after startup, and about 1.7 GiB more once it has encoded an image.
+- The default context is 262,144 tokens. With the drafter and the projector the server uses 17.9 GiB of VRAM after startup, and about 1.6 GiB more once it has encoded an image.
 - `citri --engine MuseGlimmer15/RX7900XTX --help` lists the engine's options.
 
 ## Building Manually
