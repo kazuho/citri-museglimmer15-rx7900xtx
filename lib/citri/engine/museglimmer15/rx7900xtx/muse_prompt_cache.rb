@@ -12,8 +12,6 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   # core's; a checkpoint holds the sliding-window rings of the target and the
   # drafter's K/V rings.
   class MusePromptCache < Citri::PromptCache
-    WIDTH = 8
-    CONFIDENCE = 0.35
 
     # The graphs of a capacity, but for the output head (which depends on
     # the sampling settings): the verifier's layer groups and the drafter,
@@ -340,8 +338,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @drafter&.inject(boundary, 0, 1, defer: true)
       timings&.finish_prompt
       if @drafter
-        _, _, drafted, accepted, = MuseDFlash.decode(@target, @drafter, @vocab, token, limit, @capacity, WIDTH, sampling, rng,
-                                                     Random.new(seed ^ 0x85ebca6b), CONFIDENCE, &emit)
+        _, _, drafted, accepted, = MuseDFlash.decode(@target, @drafter, @vocab, token, limit, @capacity, @target.widest, sampling, rng,
+                                                     Random.new(seed ^ 0x85ebca6b), DFlash2::MIN_SURVIVAL, &emit)
         timings&.record_drafts(drafted, accepted)
       else
         limit.times do |i|

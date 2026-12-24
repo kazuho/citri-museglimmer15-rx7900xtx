@@ -60,22 +60,41 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       def cost(n) = @cost[n] || @unit*RELATIVE_COST.fetch(n)
     end
 
-    def self.propose(handle,pos,anchor,width,sampling,rng,min_confidence,adaptive=nil)
+    # A proposal counts only if verification accepts every one before it too:
+    # the product of their confidences estimates that chance. Another row up
+    # to eight costs little, so drafting stops only below MIN_SURVIVAL. Past
+    # the rows scored first, a long round costs about a token, which pays
+    # from LONG_SURVIVAL; its sixteen rows then cost the same however many
+    # hold proposals, so it drafts them all.
+    MIN_SURVIVAL = 0.1
+    LONG_SURVIVAL = 0.5
+
+    def self.propose(handle,pos,anchor,width,sampling,rng,min_survival,adaptive=nil)
       raw = handle.lattice(pos,anchor)
       predecessor = 0
+      scored = 0 # the block's rows before raw's first
+      survival = 1.0
       proposals = []
       confidences = [] if adaptive
       (width-1).times do |i|
-        ids = raw.byteslice(i*1088,64).unpack('e16').map(&:to_i)
-        logits = raw.byteslice(i*1088+64*(1+predecessor),64).unpack('e16')
+        if (i-scored)*1088 == raw.bytesize
+          # Score the rest of the block, or stop. As with the cutoff, the
+          # choice precedes the next draw.
+          break if survival < LONG_SURVIVAL
+          raw, scored = handle.rest_lattice, i
+        end
+        row = (i-scored)*1088
+        ids = raw.byteslice(row,64).unpack('e16').map(&:to_i)
+        logits = raw.byteslice(row+64*(1+predecessor),64).unpack('e16')
         # Stop before drawing the next proposal, so all retained draws still
         # follow the q used by the rejection sampler. In greedy mode use the
         # untempered distribution for the confidence test.
         temp = sampling.temperature
         q = Sampling.distribution(ids,logits,temp)
-        if adaptive || min_confidence.positive?
+        if adaptive || min_survival.positive?
           confidence = temp.zero? ? Sampling.distribution(ids,logits,1.0).values.max : q.values.max
-          break if !adaptive && confidence < min_confidence
+          survival *= confidence
+          break if !adaptive && scored.zero? && survival < min_survival
           confidences << confidence if adaptive
         end
         id = Sampling.draw(q,rng)
@@ -83,7 +102,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         proposals << [id,q]
         sampling = sampling.after_token(id)
       end
-      adaptive ? proposals.first(adaptive.choose(confidences,min_confidence)) : proposals
+      adaptive ? proposals.first(adaptive.choose(confidences,min_survival)) : proposals
     end
 
     # Return accepted draft tokens plus one correction (or bonus) drawn from

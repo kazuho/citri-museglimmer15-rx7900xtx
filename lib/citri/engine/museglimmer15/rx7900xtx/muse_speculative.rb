@@ -94,6 +94,15 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       result
     end
 
+    # The lattice rows of the block's other proposals, after lattice.
+    def rest_lattice
+      t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      Compute.check(Compute.run_chain([@ctx], 1, MuseDrafter::REST_MODE))
+      @seconds[:rest] += Process.clock_gettime(Process::CLOCK_MONOTONIC)-t
+      @seconds[:rests] += 1
+      @arena[@graph.output*4+@graph.lattice_bytes, @graph.rest_bytes]
+    end
+
     # GPU times of the last run, by kernel.
     def times = @graph.prompt_times(@ctx)
 
@@ -122,11 +131,12 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
   # The DFlash2 rounds after the first sampled token (the anchor): the
   # drafter forecasts a block after each anchor, and the target verifies
-  # the anchor and up to width-1 proposals in one pass. Yields each emitted
+  # the anchor and up to width-1 proposals in one pass (seven, or in a long
+  # round up to fifteen: see DFlash2::LONG_SURVIVAL). Yields each emitted
   # token, at most limit, and stops at an end-of-generation token. The
   # anchor's deferred injection must be pending in the drafter.
   module MuseDFlash
-    def self.decode(v, d, vocab, anchor, limit, capacity, width, sampling, rng, draft_rng, confidence)
+    def self.decode(v, d, vocab, anchor, limit, capacity, width, sampling, rng, draft_rng, min_survival)
       clock = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
       rounds = emitted = proposed = accepted = 0
       elapsed = Hash.new(0.0)
@@ -141,7 +151,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         sampling = sampling.after_token(anchor)
         pos = v.position
         t = clock.call
-        proposals = pos+width <= capacity ? DFlash2.propose(d, pos, anchor, width, sampling, draft_rng, confidence) : []
+        fits = [width, 8].find { |w| w <= width && pos+w <= capacity }
+        proposals = fits ? DFlash2.propose(d, pos, anchor, fits, sampling, draft_rng, min_survival) : []
         elapsed[:draft] += clock.call-t
         t = clock.call
         rows = v.verify([anchor]+proposals.map(&:first))

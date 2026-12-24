@@ -20,8 +20,11 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # Each layer's K/V ring holds the window plus the block and an injection.
     RING_EXTRA = 2*BLOCK
     LATTICE_WORDS = CANDIDATES + CANDIDATES*CANDIDATES
-    # Verification takes up to eight rows: the anchor and seven proposals.
+    # A forecast scores the first seven proposals, which with the anchor fill
+    # the widest fast verification (eight rows). Another run (REST_MODE)
+    # scores the other eight, for a verification of sixteen rows.
     PROPOSALS = 7
+    REST = BLOCK-1-PROPOSALS
     attr_reader :gather, :inject_position, :anchor, :taps, :mask, :sources
 
     # sources: the word offsets of the five target taps (in tap order) in
@@ -45,6 +48,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
 
     def lattice_bytes = PROPOSALS*LATTICE_WORDS*4
+    def rest_bytes = REST*LATTICE_WORDS*4
     def window = meta('attention.sliding_window')
 
     # The device memory of the target's feature rings (MuseVerifier ring:)
@@ -55,17 +59,22 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # the last): fc, the encoder norm and each layer's K/V, without the
     # block's forecast.
     INJECT_MODE = 2
+    # The mode that scores the REST proposals of the forecast just run.
+    REST_MODE = 3
 
     private
 
-    # Prompt schedules: the full one, and the injection's ops alone.
+    # Prompt schedules: the forecast, and the injection's ops and the other
+    # proposals' alone.
     def build_prompt_schedule
+      @part = :forecast
       super
       main = [@prompt_base, @prompt_params, @prompt_dispatches]
-      @inject_only = true
-      super
-      @inject_schedule = [@prompt_base, @prompt_params, @prompt_dispatches]
-      @inject_only = false
+      @part_schedules = {INJECT_MODE => :inject, REST_MODE => :rest}.transform_values do |part|
+        @part = part
+        super()
+        [@prompt_base, @prompt_params, @prompt_dispatches]
+      end
       @prompt_base, @prompt_params, @prompt_dispatches = main
     end
 
@@ -74,21 +83,33 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def prompt_operations
       ops = super
       ops.each { |kernel, _, args| args[0] = prompt_kernel(*args[0]) if kernel == :direct && args[0].is_a?(Array) }
-      return ops unless @inject_only
       last = ops.index { |op| op.equal?(@inject_last) } or raise 'injection ops were rewritten'
-      ops.first(last+1)
+      rest = ops.index { |op| op.equal?(@rest_first) } or raise 'proposal ops were rewritten'
+      case @part
+      when :inject then ops.first(last+1)
+      when :rest then ops.drop(rest)
+      else ops.first(rest)
+      end
     end
 
     def relocate_extra_schedules(resolve)
       super
-      @inject_schedule[1] = @inject_schedule[1].unpack('L*').map(&resolve).pack('L*')
-      @inject_schedule.last.each { |op| op[1] = op[1].unpack('L*').map(&resolve).pack('L*') }
+      @part_schedules.each_value do |schedule|
+        schedule[1] = schedule[1].unpack('L*').map(&resolve).pack('L*')
+        schedule.last.each { |op| op[1] = op[1].unpack('L*').map(&resolve).pack('L*') }
+      end
     end
 
     def record_extra_schedules(ctx, previous, readback)
       super
       Compute.check(Compute.begin_extra(ctx, INJECT_MODE-2))
-      record_prompt_rows(ctx, previous, @batch, @inject_schedule.last)
+      record_prompt_rows(ctx, previous, @batch, @part_schedules.fetch(INJECT_MODE).last)
+      Compute.check(Compute.finish(ctx))
+      # The inputs' memory may hold the forecast's results by now: no copies.
+      Compute.check(Compute.begin_extra(ctx, REST_MODE-2))
+      Compute.inputs(ctx, [])
+      record_grids(ctx, @part_schedules.fetch(REST_MODE).last)
+      Compute.output(ctx, @output*4+lattice_bytes, rest_bytes)
       Compute.check(Compute.finish(ctx))
     end
 
@@ -100,8 +121,13 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def record_prompt_rows(ctx, previous, width, dispatches)
       raise 'the drafter has no previous group' if previous
       Compute.inputs(ctx, [[@input*4, @emb*4], [@position*4, width*4], [@gather*4, 8], [@inject_position*4, width*4], [@anchor*4, 4]])
+      record_grids(ctx, dispatches)
+    end
+
+    def record_grids(ctx, dispatches)
       dispatches.each { |kernel, params, groups, n, independent| record_grid(ctx, kernel, params, groups, n, independent) }
     end
+
     def noncausal? = true
     def prompt_attention_waves = meta('attention.head_count') / meta('attention.head_count_kv')
     def prompt_attention_kernel = "muse_prompt_attention#{prompt_attention_waves}"
@@ -132,8 +158,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         rows.close
       end
       arena[(@input+@emb)*4, mask.bytesize*(BLOCK-1)] = mask*(BLOCK-1)
-      base, params, = @inject_schedule
-      arena[base*4, params.bytesize] = params
+      @part_schedules.each_value { |base, params, _| arena[base*4, params.bytesize] = params }
       offset, t, = @head
       File.open(@target.path, 'rb') { |io| Weights.load(io, t, arena+offset*4, false, tile_words: weight_layout(t)) }
       File.open(@model.path, 'rb') do |io|
@@ -228,9 +253,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @dispatches << [:direct, nil, [[kernel, formats], params.pack('L*').ljust(64, "\0"), groups, rows]]
     end
 
-    # Top-16 candidates of the proposal rows that verification can take
-    # (block rows 1 to 7) and their transition scores. The output head
-    # projects block rows 1 to 8 in one pass.
+    # Top-16 candidates of the proposal rows (block rows 1 to 15) and their
+    # transition scores, the first PROPOSALS and the REST as separate ops.
     def lattice(x)
       @layer = nil
       y = input_norm(x, nil, 'output_norm').last
@@ -239,24 +263,29 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       offset, t, = weight('output.weight')
       cols, = t.dims
       logits = reserve(8*@vocab)
-      # muse_verify_rows8 reads the 756 MB head once for the eight rows, as
-      # verification does.
-      params = [0, @quantized.fetch(y)+10*cols/32, logits, cols, offset, 0, 0, 0, @table_offset, @vocab, 0, 0, 8]
-      direct_variant('muse_verify_rows8', [projection_format(t), 0], params, @vocab/8, 1)
       @predecessor, @successor = Array.new(2) { reserve(@vocab*RANK/2) }
-      rows = PROPOSALS
-      lists = Array.new(2) { reserve(rows*((@vocab+255)/256)*CANDIDATES*2) }
-      input, count, pass = logits, @vocab, 0
-      loop do
-        groups = (count+255)/256
-        out = lists[pass%2]
-        direct('dflash2_top16', [input, out, count, pass.zero? ? 0 : 1], groups, rows)
-        input = out
-        break if groups == 1
-        count, pass = groups*CANDIDATES, pass+1
-      end
       result = alloc(@emb)
-      direct('muse_selector', [input, result, @predecessor, @successor, gate, @anchor], CANDIDATES*CANDIDATES, rows)
+      before = 0
+      [[0, PROPOSALS], [PROPOSALS, REST]].each do |first, rows|
+        # muse_verify_rows8 reads the 756 MB head once for up to eight rows,
+        # as verification does.
+        params = [0, @quantized.fetch(y)+(first+1)*10*cols/32, logits, cols, offset, 0, 0, 0, @table_offset, @vocab, 0, 0, rows]
+        direct_variant('muse_verify_rows8', [projection_format(t), 0], params, @vocab/8, 1)
+        @rest_first = @dispatches.last if first.positive?
+        lists = Array.new(2) { reserve(rows*((@vocab+255)/256)*CANDIDATES*2) }
+        input, count, pass = logits, @vocab, 0
+        loop do
+          groups = (count+255)/256
+          out = lists[pass%2]
+          direct('dflash2_top16', [input, out, count, pass.zero? ? 0 : 1], groups, rows)
+          input = out
+          break if groups == 1
+          count, pass = groups*CANDIDATES, pass+1
+        end
+        direct('muse_selector', [input, result+first*LATTICE_WORDS, @predecessor, @successor, gate, @anchor, first, before],
+               CANDIDATES*CANDIDATES, rows)
+        before = input + (rows-1)*2*CANDIDATES
+      end
       result
     end
   end

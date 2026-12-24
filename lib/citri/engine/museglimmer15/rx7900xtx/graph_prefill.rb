@@ -338,7 +338,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       relocate_extra_schedules(decode)
     end
 
-    SPLIT_ROWS = 8
+    SPLIT_ROWS = 16
     # With split temporaries: the words of the batch-wide placement, which
     # only the prefill schedule reads.
     public attr_reader :prefill_temporaries

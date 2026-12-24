@@ -3,17 +3,21 @@ require_relative 'muse_glimmer'
 
 class Citri::Engine::MuseGlimmer15::RX7900XTX
   # Muse Glimmer target groups for DFlash2. Besides prompt batches, each group
-  # records verification widths 2 to 8 as extra modes, numbered as Qwen4's
-  # (and as CITRI_PROFILE_VERIFY_WIDTH selects them). The
+  # records verification widths 2 to 8 and 16 as extra modes, up to 8 numbered
+  # as Qwen4's (and as CITRI_PROFILE_VERIFY_WIDTH selects them). The
   # residual stream entering each tapped layer is the drafter's feature.
   # Rows that fail verification leave K/V beyond the committed position,
   # which later rows overwrite: the sliding-window rings hold RING_SLACK
   # positions past the window for that.
   class MuseVerifierGraph < MuseGlimmer
-    WIDTH_MODES = {2=>2, 3=>16, 4=>3, 5=>17, 6=>18, 7=>19, 8=>4}.freeze
+    WIDTH_MODES = {2=>2, 3=>16, 4=>3, 5=>17, 6=>18, 7=>19, 8=>4, 16=>20}.freeze
     attr_reader :tap
 
     def verification_times(ctx, width) = prompt_times(ctx, *@verify.fetch(width))
+
+    # Whether sixteen rows read each weight once (muse_verify_int8, for Q4_K
+    # with one scale per super-block); other formats take the generic tiles.
+    def wide? = !@tiled
 
     def self.groups(model, capacity, taps:, batch:, candidates:, sampling:, split_temporaries: false)
       body(model, capacity, taps: taps, batch: batch, split_temporaries: split_temporaries) +
@@ -32,7 +36,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # The output head for the sampling settings: candidates top-k pairs and
     # the penalties.
     def self.head(model, capacity, candidates:, sampling:)
-      new(model, [], capacity, batch: 8, logits: true, greedy: false, candidates: candidates, sampling: sampling)
+      new(model, [], capacity, batch: 16, logits: true, greedy: false, candidates: candidates, sampling: sampling)
     end
 
     def initialize(model, layers, capacity, taps: [], **kwargs)
@@ -41,6 +45,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
 
     private
+
+    def projection_route(...)
+      super.tap { |route| @tiled = true if @batch == 16 && route == :tile }
+    end
 
     def layer_input(h, layer)
       return unless @tap_layers.include?(layer)
@@ -263,6 +271,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # rows (row i of the last run at offset+i*width), in tap order.
     def tap_sources = @taps
 
+    # The widest verification that costs about as much as one row.
+    def widest = @active.all? { |g, _, _| g.wide? } ? 16 : 8
+
     def verification_times(width)
       sums = Hash.new(0.0)
       @active.each { |g, ctx, _| g.verification_times(ctx, width).each { |name, ms| sums[name] += ms } }
@@ -275,11 +286,13 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       row
     end
 
-    # Rows describe the distribution after each input (anchor first).
+    # Rows describe the distribution after each input (anchor first). Nine to
+    # fifteen inputs run as sixteen rows, which repeat the last position.
     def verify(ids)
-      raise ArgumentError, 'verification widths are 1 to 8' unless ids.size.between?(1, 8)
+      raise ArgumentError, 'verification widths are 1 to 16' unless ids.size.between?(1, 16)
       @pending = [@position, ids.dup]
-      rows = forward(ids, ids.size == 1 ? 0 : MuseVerifierGraph::WIDTH_MODES.fetch(ids.size), true)
+      width = ids.size > 8 ? 16 : ids.size
+      rows = forward(ids, width == 1 ? 0 : MuseVerifierGraph::WIDTH_MODES.fetch(width), true, pad: width)
       @position = @pending.first
       rows
     end
