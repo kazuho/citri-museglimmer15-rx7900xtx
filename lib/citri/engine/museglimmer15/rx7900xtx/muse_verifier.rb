@@ -50,6 +50,40 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       super.tap { |route| @tiled = true if @batch == 16 && route == :tile }
     end
 
+    # Up to eight token rows, the attention gate's projection runs beside
+    # attention instead of with Q, K and V: only the merge after attention
+    # reads the gate. (With muse_verify_int8's 16 rows this gains nothing.)
+    # It precedes attention here, without a barrier, so that placement keeps
+    # the operands of both apart; schedule_prompt_attention swaps the two.
+    def prompt_operations
+      return super unless @batch.between?(2, 8)
+      ops = super.dup
+      @gates_beside_attention = {}
+      ops.select { |kernel, _, _| kernel == 1 }.each do |attention|
+        at = ops.index { |op| op.equal?(attention) }
+        gate = ops[at+1][2][2]
+        from = ops[0...at].rindex { |kernel, _, args| kernel.is_a?(Integer) && kernel >= KERNELS.size && args[2] == gate }
+        raise 'expected the attention gate projection' unless from
+        kernel, groups, args = ops.delete_at(from)
+        # The projection before it now ends the group.
+        ops[from-1] = ops[from-1].first(3)
+        ops.insert(at-1, [kernel, groups, args, true])
+        @gates_beside_attention[attention[2].object_id] = true
+      end
+      ops
+    end
+
+    # Attention is recorded first: it starts at once, and the gate's
+    # workgroups fill the GPU around it.
+    def schedule_prompt_attention(groups, args, heads, merge)
+      return super unless @batch.between?(2, 8) && @gates_beside_attention.key?(args.object_id)
+      gate = @prompt_dispatches.pop
+      at = @prompt_dispatches.size
+      super
+      @prompt_dispatches[at][4] = true
+      @prompt_dispatches.insert(at+1, gate)
+    end
+
     def layer_input(h, layer)
       return unless @tap_layers.include?(layer)
       raise 'multiple feature taps in one group' if @tap
