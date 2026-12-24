@@ -21,7 +21,12 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     BACKBONE_FORMATS = %w[Q4_K Q5_K Q6_K Q8_0 IQ4_XS IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S].map { |type| TILES.fetch(type).first }.freeze
     # llama.cpp normalizes the attention and FFN outputs with this epsilon.
     POST_NORM_EPS = 1e-8
-    LAYERS_PER_GROUP = 4
+    # Within a group, a layer's last norm unit also prepares the next layer's
+    # input; between groups that takes more steps, and each group has its own
+    # workspace. A group is one storage buffer, of at most 4 GiB: eight layers
+    # take 2.8 GiB with a 1M context (3.0 when Q4_K is not recoded). The
+    # drafter reads at most one layer's input per group; Meta's, every twelfth.
+    LAYERS_PER_GROUP = 8
     # Sliding-window caches hold this many positions beyond the window, so
     # that rows written ahead (verification, prompt batches) overwrite none of
     # the positions an earlier row still sees.

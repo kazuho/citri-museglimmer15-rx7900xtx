@@ -126,13 +126,13 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     # What a saved session (Citri::PromptCache#save_session) depends on: the
     # model files, by name, size and a digest of their first 4 MiB (the
-    # metadata and the tensor layout), the options that change the state's
-    # layout, and the state's size.
+    # metadata and the tensor layout), the options and the layer groups, which
+    # change the state's layout, and the state's size.
     def fingerprint
       @files ||= [@model.path, @draft_model&.path].compact.map do |path|
         "#{File.basename(path)} #{File.size(path)} #{Digest::SHA256.hexdigest(File.binread(path, 4 << 20))}"
       end
-      (['MuseGlimmer15/RX7900XTX'] + @files + [('drafter shares memory' if @share_drafter)].compact + ["state #{state_bytes}"]).join('; ')
+      (['MuseGlimmer15/RX7900XTX'] + @files + [('drafter shares memory' if @share_drafter)].compact + ["#{MuseGlimmer::LAYERS_PER_GROUP} layers per group", "state #{state_bytes}"]).join('; ')
     end
 
     # The bytes the shared region saves (nil without one).
