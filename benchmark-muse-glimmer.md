@@ -124,7 +124,7 @@ At 52,000 positions sixteen rows took 24.7 ms where eight took 21.4. Removing ea
 
 With the benchmark above this takes 0.1 to 0.2 ms off a round (Python 26.3 ms, English 26.0); the rates, 174.7 ± 21.2 and 146.3 ± 9.1, differ from those above mostly by the texts drawn.
 
-Tried without enough gain: prompt batches' two-role kernel for sixteen rows (no gain with eight waves, 0.15 ms with sixteen). The drafter overstates deep branches (at the seventh token it says 11% and 6% come true), but ranking branches by corrected chances changed recorded rounds by less than about 1% either way.
+Tried without enough gain: prompt batches' two-role kernel for sixteen rows (no gain with eight waves, 0.15 ms with sixteen). The drafter overstates deep branches (at the seventh token it says 11% and 6% come true), but ranking branches by corrected chances changed recorded rounds by less than about 1% either way, and learning the corrections while decoding, as the Qwen4 engine's adaptive window does, by -2.4% to +0.9%.
 
 ### Weight layout
 
