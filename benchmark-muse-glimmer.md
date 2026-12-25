@@ -126,6 +126,14 @@ With the benchmark above this takes 0.1 to 0.2 ms off a round (Python 26.3 ms, E
 
 Tried without enough gain: prompt batches' two-role kernel for sixteen rows (no gain with eight waves, 0.15 ms with sixteen). The drafter overstates deep branches (at the seventh token it says 11% and 6% come true), but ranking branches by corrected chances changed recorded rounds by less than about 1% either way, and learning the corrections while decoding, as the Qwen4 engine's adaptive window does, by -2.4% to +0.9%.
 
+### What drafting costs
+
+A forecast takes 3.53 ms, of which the output head (0.69 GB) is 0.85, and the other eight proposals of a long round 1.01 ms, of which the head is 0.87 (its rows left out of the dispatch). Looked at on recorded rounds and a 3,000-token text, not built:
+
+- Forecasting beside the verification: the next forecast starts from the round's last token, which no row held unless every proposal was accepted, in 8% of sampled rounds.
+- A head of common tokens: tokens below 32,768 and those already in the context would lose 9 to 18% of the output.
+- A first pass over the head's upper two bits of each weight, then exact scores for the best: its first 128 tokens held all of 327 right tokens and 97% of the exact four best. Half the bytes take 3.10 ms for the forecast and 0.56 for the other proposals, before the second pass.
+
 ### Weight layout
 
 Q4_K holds a scale and a minimum for each of a super-block's eight blocks, 16 bytes per 256 weights. In Muse Glimmer's INT4 files, and in unsloth's Q4_K_M drafter, the eight are equal, and the kernels need only two FP16 products. Computing those at load takes 132 words per 1,024 weights instead of 144, with the same results and 1.3 GiB less VRAM. A first version kept the tiles of 32 blocks ("132-word tiles" below); the engine, since `89e5766`, stores sixteen rows side by side at the same size (`citri_row_strips`; below). Q4_K that cannot be recoded runs from GGUF-sized tiles, with `--disable-recode`. Verification:
