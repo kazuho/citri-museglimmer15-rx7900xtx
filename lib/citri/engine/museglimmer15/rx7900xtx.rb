@@ -4,6 +4,7 @@ require_relative 'rx7900xtx/models'
 require_relative 'rx7900xtx/images'
 require_relative 'rx7900xtx/muse_chat'
 require_relative 'rx7900xtx/muse_prompt_cache'
+require_relative 'rx7900xtx/token_cache'
 
 class Citri::Engine::MuseGlimmer15::RX7900XTX
   include Citri::OpenAI
@@ -30,6 +31,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       '--presence-penalty N' => 'Presence penalty for recent tokens (default 0)',
       '--repetition-penalty N' => 'Repetition penalty for recent tokens (default 1)',
       '--enable-tolerant-tool-calls' => 'Also accept function calls that differ from the template\'s format (default: return them as text)',
+      '--enable-token-cache' => 'Retain ordinary chat text and its token IDs across requests (default: off)',
       '--cache-sessions N' => 'Cached sessions including the active one (default 4)',
       '--cache-storage MODE' => 'Prompt cache storage: file or ram (default ram)',
       '--cache-size MIB' => 'Prompt cache budget in MiB (default 4096)'
@@ -42,7 +44,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   # numbers and symbols.
   # share_drafter: true makes the drafter share GPU memory with prefill even
   # when everything fits (for tests).
-  def initialize(model: Models::DEFAULT, context_size: nil, gpu: nil, draft: nil, vision: nil, mmproj: nil, model_id: nil, max_output_tokens: nil, seed: nil,
+  def initialize(model: Models::DEFAULT, context_size: nil, gpu: nil, draft: nil, vision: nil, mmproj: nil, model_id: nil, token_cache: false, max_output_tokens: nil, seed: nil,
                  reasoning: MuseSampling::DEFAULT_EFFORT, temperature: nil, reasoning_temperature: nil, top_p: nil, top_k: nil,
                  min_p: nil, presence_penalty: nil, repetition_penalty: nil, cache_sessions: 4, cache_storage: :ram, cache_size: 4096,
                  tolerant_tool_calls: false, recode: nil, share_drafter: false)
@@ -51,6 +53,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     raise ArgumentError, 'draft must be a file, enabled or disabled' unless [nil, true, false].include?(draft) || draft.is_a?(String)
     raise ArgumentError, 'vision must be enabled or disabled' unless [nil, true, false].include?(vision)
     raise ArgumentError, 'tolerant-tool-calls must be enabled or disabled' unless [true, false].include?(tolerant_tool_calls)
+    raise ArgumentError, 'token-cache must be enabled or disabled' unless [true, false].include?(token_cache)
     @tolerant_tool_calls = tolerant_tool_calls
     raise ArgumentError, 'recode must be enabled or disabled' unless [nil, true, false].include?(recode)
     model, draft, mmproj, recode = Models.resolve(model, draft, vision, mmproj, recode)
@@ -84,6 +87,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     @model_id = model_id || @model.metadata.fetch('general.name', File.basename(model, '.gguf'))
     @draft = draft
     @vocab = Vocab.open(model)
+    @token_cache = TokenCache.new if token_cache
     # Longest first, the order in which llama.cpp matches them.
     @specials = Vocab.specials(@vocab).sort_by { |_, text, _| -text.bytesize }
     @message_start, @message_body, @message_end = %w[<|start|> <|message|> <|eom|>].map { |s| Vocab.tokens(@vocab, s, true, false).fetch(0) }
@@ -133,6 +137,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   def prompt_cache = @cache
 
   def close
+    @token_cache = nil
     @cache&.close
     @images&.close
     Vocab.close(@vocab) if @vocab
@@ -169,7 +174,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     conversation = MuseChat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto'), reasoning: effort) if request.chat
     text = request.chat ? conversation.prompt : data['prompt']
     raise ArgumentError, 'expected a nonempty text prompt' unless text.is_a?(String) && !text.empty?
-    ids = request.chat ? Chat.tokens(@vocab, @specials, text) : Vocab.tokens(@vocab, text)
+    cache = @token_cache if request.reuse
+    ids = request.chat ? Chat.tokens(@vocab, @specials, text, cache: cache) : Vocab.tokens(@vocab, text)
     ids, images = with_images(ids, conversation.images) if request.chat
     Prepared.new(ids, sampling, conversation, images || {})
   end

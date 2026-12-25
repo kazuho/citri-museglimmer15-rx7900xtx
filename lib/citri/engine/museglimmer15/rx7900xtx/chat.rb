@@ -81,7 +81,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # not parsing special tokens, so that a message can mention <|im_end|>
     # without ending itself. Without such mentions, the tokens are those of the
     # unmarked prompt tokenized whole.
-    def self.tokens(vocab, specials, marked)
+    def self.tokens(vocab, specials, marked, cache: nil)
       text = +''.b
       spans = []
       position = 0
@@ -125,7 +125,12 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       head, tail = ids.first(cut), ids.drop(cut + bare.size)
       head + pieces.flat_map do |piece|
         next [piece] if piece.is_a?(Integer)
-        Vocab.tokens(vocab, text.byteslice(piece[0], piece[1] - piece[0]).force_encoding(Encoding::UTF_8), false, false)
+        ordinary = text.byteslice(piece[0], piece[1] - piece[0]).force_encoding(Encoding::UTF_8)
+        if cache
+          cache.fetch(ordinary) { Vocab.tokens(vocab, ordinary, false, false) }
+        else
+          Vocab.tokens(vocab, ordinary, false, false)
+        end
       end + tail
     end
 
