@@ -30,6 +30,7 @@ The gem brings in the `citri` gem and fetches the llama.cpp commit it pins. `cit
 - DFlash2 speculative decoding and image input are on by default. `--disable-draft` and `--disable-vision` turn them off; `--draft FILE` and `--mmproj FILE` use local files.
 - `--listen 9000` or `--listen HOST:PORT` choose another address. Without `--listen`, the prompt on stdin is sent as one user message; the answer goes to stdout and the reasoning to stderr.
 - The server renders chats with the model's own template, returns its reasoning and tool calls, and keeps sessions in the prompt cache. If function calls sometimes come back as text, `--enable-tolerant-tool-calls` also accepts calls that differ from the template's format.
+- With `--enable-header-checkpoint`, the RAM prompt cache can keep an extra checkpoint after the template's system message, including tool definitions. It applies to chat requests that allow cache reuse, with a system prefix of at least 512 tokens ending before the first regular checkpoint. The cache must have room alongside its regular checkpoints and parked sessions. Reusing the checkpoint requires the same session key and token prefix. Splitting the prompt adds work on the first request and can change floating-point rounding.
 - The default context is 262,144 tokens. With the drafter and the projector the server uses 17.9 GiB of VRAM after startup, and about 1.6 GiB more once it has encoded an image.
 - `citri --engine MuseGlimmer15/RX7900XTX --help` lists the engine's options.
 

@@ -32,7 +32,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       '--enable-tolerant-tool-calls' => 'Also accept function calls that differ from the template\'s format (default: return them as text)',
       '--cache-sessions N' => 'Cached sessions including the active one (default 4)',
       '--cache-storage MODE' => 'Prompt cache storage: file or ram (default ram)',
-      '--cache-size MIB' => 'Prompt cache budget in MiB (default 4096)'
+      '--cache-size MIB' => 'Prompt cache budget in MiB (default 4096)',
+      '--enable-header-checkpoint' => 'Keep an extra RAM checkpoint for a long chat system message when there is room'
     }
   end
 
@@ -45,7 +46,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   def initialize(model: Models::DEFAULT, context_size: nil, gpu: nil, draft: nil, vision: nil, mmproj: nil, model_id: nil, max_output_tokens: nil, seed: nil,
                  reasoning: MuseSampling::DEFAULT_EFFORT, temperature: nil, reasoning_temperature: nil, top_p: nil, top_k: nil,
                  min_p: nil, presence_penalty: nil, repetition_penalty: nil, cache_sessions: 4, cache_storage: :ram, cache_size: 4096,
-                 tolerant_tool_calls: false, recode: nil, share_drafter: false)
+                 header_checkpoint: false, tolerant_tool_calls: false, recode: nil, share_drafter: false)
+    raise ArgumentError, 'header-checkpoint must be enabled or disabled' unless [true, false].include?(header_checkpoint)
     explicit = !context_size.nil?
     @context_size = integer('context-size', context_size) if explicit
     raise ArgumentError, 'draft must be a file, enabled or disabled' unless [nil, true, false].include?(draft) || draft.is_a?(String)
@@ -88,12 +90,13 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     @specials = Vocab.specials(@vocab).sort_by { |_, text, _| -text.bytesize }
     @message_start, @message_body, @message_end = %w[<|start|> <|message|> <|eom|>].map { |s| Vocab.tokens(@vocab, s, true, false).fetch(0) }
     @image_token = Vocab.tokens(@vocab, MuseChat::IMAGE_TOKEN, true, false).fetch(0)
+    @system_end_token = Vocab.tokens(@vocab, '<|eot|>', true, false).fetch(0) if header_checkpoint
     @images = Images.new(mmproj, @vocab, @model.metadata.fetch('muse-glimmer.embedding_length')) if mmproj
     build = plan_memory(draft, gpu_index, requested, explicit, share_drafter)
     @context_size = build.capacity
     @cache = MusePromptCache.new(@model, @vocab, @context_size, draft: draft, gpu_index: gpu_index, sessions: sessions,
                                  ram_mib: budget, storage: storage, images: @images, image_token: @image_token,
-                                 share_drafter: build.share, build: build)
+                                 share_drafter: build.share, build: build, header_checkpoint: header_checkpoint)
     @cache.allocate(@defaults)
     if @images && (room = @cache.room_for_images) < @images.gpu_bytes
       @vision_off = "images are off: the image encoder needs #{@images.gpu_bytes / 2**20} MiB of GPU memory and " \
@@ -181,6 +184,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   # completions stream every token.
   def complete(prepared, request, limit, timings)
     ids, conversation, stops = prepared.ids, prepared.conversation, request.stops
+    # MuseChat starts with a template-rendered system message and escapes
+    # special markers in its content.
+    system_end = ids.index(@system_end_token) if conversation && @system_end_token && request.reuse
     output = nil
     header = conversation ? +''.b : nil
     call_bytes = nil
@@ -214,7 +220,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
     reason = with_images_of(prepared) { catch(:stop) do
       @cache.generate(ids, limit, sampling: prepared.sampling, seed: request.seed, reuse: request.reuse, key: request.cache_key,
-                      timings: timings) do |id|
+                      timings: timings, header_position: (system_end + 1 if system_end)) do |id|
         timings.record_token
         if conversation && id == @message_body && header
           recipient = header.force_encoding('UTF-8').scrub[/\bto=(\S+)/, 1] || 'user'

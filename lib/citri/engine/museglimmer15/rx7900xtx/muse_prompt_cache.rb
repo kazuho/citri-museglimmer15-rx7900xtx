@@ -107,12 +107,22 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # in a ring until decoding. build: graphs (from build) for the first
     # bind, if its capacity and sharing match.
     def initialize(model, vocab, capacity, draft: nil, gpu_index: nil, images: nil, image_token: nil, share_drafter: false,
-                   build: nil, **options)
+                   build: nil, header_checkpoint: false, **options)
       super(capacity, **options)
       @model, @vocab, @gpu_index, @images, @image_token = model, vocab, gpu_index, images, image_token
       @draft_model = GGUF.new(draft) if draft
       @share_drafter = share_drafter && !!draft
       @build = build
+      @header_checkpoint = header_checkpoint
+    end
+
+    def generate(ids, limit, reuse:, header_position: nil, **options, &emit)
+      @header_scheduled = false
+      @header_position = if @header_checkpoint && reuse && !@file_backed && header_position &&
+                            header_position.between?(512, Citri::PromptCache::SPACING - 1) && header_position < ids.size - 1
+                           header_position
+                         end
+      super(ids, limit, reuse: reuse, **options, &emit)
     end
 
     # Without images (when the image encoder cannot fit).
@@ -143,6 +153,34 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def allocate(sampling) = bind(prepare_sampling(sampling, []), 0)
 
     private
+
+    def next_stop(pos)
+      stop = super
+      return stop unless @header_position && pos.zero? && @header_position < stop
+      # Reserve room for every ordinary stop even if thinning could later
+      # discard some. The extra snapshot must fit alongside parked sessions.
+      ordinary = (@checkpoint_boundary - 1) / Citri::PromptCache::SPACING + 1
+      ordinary += 1 if @question_edge
+      return stop if (ordinary + 1) * state_bytes + parked_bytes > @budget
+      @header_scheduled = true
+      @header_position
+    end
+
+    def checkpoint_plan
+      plan = super
+      plan[@header_position] = true if @header_scheduled
+      plan
+    end
+
+    # Give the common header one extra checkpoint when the usual checkpoints
+    # and parked sessions leave enough host memory.
+    def checkpoint(position)
+      header = @checkpoints[@header_position] if @header_position
+      super
+      return unless header && !@checkpoints.key?(@header_position)
+      return if (@checkpoints.size + 1) * state_bytes + parked_bytes > @budget
+      self.checkpoints = { @header_position => header }.merge(@checkpoints)
+    end
 
     def prepare_sampling(sampling, ids) = sampling.for_generation(@vocab, ids)
     def begin_prompt
@@ -308,9 +346,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         from = stop-window
       end
       @drafter.deferred = [from, stop]
-      # The checkpoint after the prompt's last segment must hold a current
-      # drafter (see Citri::PromptCache), so the drafter comes back now.
-      restore_drafter(stop, timings) if stop == ids.size-1
+      # The prompt tip and the reusable header need current drafter rings.
+      restore_drafter(stop, timings) if stop == ids.size-1 || (stop == @header_position && checkpoint_plan[stop])
     end
 
     # The drafter back in the region, with the features the prompt left.
