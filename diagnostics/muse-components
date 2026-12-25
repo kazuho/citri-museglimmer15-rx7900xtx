@@ -115,13 +115,13 @@ def measure(mode, target_path, draft_path)
     # Whole batches only: the last one ends at the context depth, and runs
     # again (rewriting the same K/V) for each timing.
     ids = ids.first(ids.size/512*512)
-    MuseVerifier.open(model, ids.size + 256, taps: [], batch: 512, candidates: 1, sampling: nil) do |v|
+    MuseVerifier.open(model, ids.size + 256, taps: [], batch: 512, candidates: 1) do |v|
       v.prefill(ids)
       chain, active = v.instance_variable_get(:@chain), v.instance_variable_get(:@active)
       return median(12.times.map { t = clock; Compute.check(Compute.run_chain(chain, active.size-1, 1)); clock - t }.drop(2)) * 1e3
     end
   end
-  MuseVerifier.open(model, ids.size + 256, taps: TAPS, batch: 512, candidates: 1, sampling: nil) do |v|
+  MuseVerifier.open(model, ids.size + 256, taps: TAPS, batch: 512, candidates: 1) do |v|
     v.prefill(ids[0...-1])
     if mode == 'draft'
       MuseDraft.open(GGUF.new(draft_path), model, ids.size + 256, v) do |d|

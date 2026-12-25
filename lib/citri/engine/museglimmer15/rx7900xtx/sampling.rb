@@ -4,6 +4,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     EFFORTS = %w[off low high xhigh].freeze
     DEFAULT_EFFORT = 'high'.freeze
     HISTORY = 64
+    # The most candidates a request can sample from.
+    CANDIDATES = 64
     attr_reader :temperature, :reasoning_temperature, :top_k, :top_p, :min_p, :presence_penalty, :repetition_penalty
 
     def self.for_prompt(text, raw_prompt: false, reasoning: nil, **options)
@@ -27,7 +29,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       if @reasoning_temperature && !(@reasoning_temperature.finite? && @reasoning_temperature >= 0)
         raise ArgumentError, 'reasoning_temperature must be finite and nonnegative'
       end
-      raise ArgumentError, 'top-k must be between 1 and 64' unless @top_k.between?(1,64)
+      raise ArgumentError, "top-k must be between 1 and #{CANDIDATES}" unless @top_k.between?(1,CANDIDATES)
       raise ArgumentError, 'top-p must be greater than 0 and at most 1' unless @top_p.positive? && @top_p <= 1
       raise ArgumentError, 'min-p must be between 0 and 1' unless @min_p.between?(0,1)
       raise ArgumentError, 'presence penalty must be finite' unless @presence_penalty.finite?
@@ -69,7 +71,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       probs.transform_values { |v| v/count }
     end
 
+    # row: at least top_k pairs of token and logit, the likeliest first.
     def target(row)
+      row = row.byteslice(0, 8*(@temperature.zero? ? 1 : @top_k))
       ids, logits = row.unpack('L<e'*(row.bytesize/8)).each_slice(2).to_a.transpose
       Sampling.distribution(ids,logits,@temperature,@top_p,@min_p)
     end
