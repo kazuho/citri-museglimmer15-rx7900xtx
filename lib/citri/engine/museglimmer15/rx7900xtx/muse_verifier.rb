@@ -268,9 +268,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def state_bytes = @active[0...-1].sum { |g, _, _| g.state_ranges.sum { |_, words| words*4 } }
     def kv_bytes(tokens) = @active.sum { |g, _, _| g.kv_bytes(tokens) }
 
-    def transfer_kv(tokens, kv, stored_tokens = nil)
+    def transfer_kv(tokens, kv, stored_tokens = nil, from: 0)
       pos = 0
-      @active.each { |g, ctx, _| pos = g.transfer_kv(ctx, tokens, kv, stored_tokens, pos) }
+      @active.each { |g, ctx, _| pos = g.transfer_kv(ctx, tokens, kv, stored_tokens, pos, from) }
     end
 
     # The sliding-window rings (and the groups' other state) at the current

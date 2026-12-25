@@ -87,17 +87,18 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @kv_layout.sum { |_,stride,ratio| (tokens/ratio)*stride*4 }
     end
 
-    # RAM keeps one string per range. A file packs the ranges consecutively,
-    # so a prefix restore must skip the unused suffix of each saved range.
-    def transfer_kv(ctx, tokens, kv, stored_tokens, pos)
+    # The K/V of positions from...tokens. RAM keeps one string per range. A
+    # file packs the ranges consecutively.
+    def transfer_kv(ctx, tokens, kv, stored_tokens, pos, from = 0)
       file = kv.is_a?(File)
       @kv_layout.each do |offset,stride,ratio|
-        n = (tokens/ratio)*stride*4
+        first = (from/ratio)*stride*4
+        n = (tokens/ratio)*stride*4 - first
         data = file ? kv.fileno : kv[pos]
-        result = Compute.transfer_kv(ctx,offset*4,@kv_scratch.first*4,@kv_scratch.last*4,n,
+        result = Compute.transfer_kv(ctx,offset*4+first,@kv_scratch.first*4,@kv_scratch.last*4,n,
                                      data,file ? pos : nil,!!stored_tokens)
         kv << result unless file || stored_tokens
-        pos += file ? ((stored_tokens || tokens)/ratio)*stride*4 : 1
+        pos += file ? n : 1
       end
       pos
     end

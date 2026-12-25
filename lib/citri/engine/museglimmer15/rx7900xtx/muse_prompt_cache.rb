@@ -158,7 +158,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def bind(sampling, _prompt_tokens)
       key = self.class.configuration(sampling)
       return if key == @configuration
-      park(@session_limit) if @target
+      park if @target
       # The new graphs allocate their memory anew, so the encoder gives it up.
       @images.close_gpu if @released
       @released = false
