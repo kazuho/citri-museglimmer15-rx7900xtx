@@ -13,9 +13,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   # image's rows instead, and the penalty history sees <|patch|>.
   #
   # Nothing here keeps embeddings between requests: the session's K/V does.
-  # A request's image bytes are given to with while it generates, and its
-  # embeddings are dropped when it ends; the table keeps only each image's
-  # token positions (about 12 KB for 1,024 tokens), for the rotary positions.
+  # A request's image bytes are given to with while it generates, on its
+  # thread, and are dropped with its embeddings when it ends; the table keeps
+  # only each image's token positions (about 12 KB for 1,024 tokens), for the
+  # rotary positions.
   class Images
     SPAN = 1 << 16 # the most tokens one image may have
     # Bits of the digest in an image's index: IDs stay within 64 bits.
@@ -23,7 +24,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # Images whose positions the table keeps; the oldest go first, and
     # come back with the same IDs when a request sends them again.
     POSITIONS_KEPT = 1024
-    Image = Struct.new(:index, :positions, :n_pos, :count, :embeddings)
+    Image = Struct.new(:index, :positions, :n_pos, :count)
+    # A request's images: the bytes and the embeddings by index.
+    Request = Struct.new(:bytes, :embeddings)
 
     # The GPU memory the encoder takes beside its weights (the file): the
     # buffers for the largest image (1,024 tokens) and the Vulkan context,
@@ -54,6 +57,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @gpu_bytes = File.size(mmproj) + GPU_EXTRA
       @cpu = Vision.native_open(mmproj, vocab, width, threads, nil)
       @by_index = {}
+      @requests = {}.compare_by_identity # by thread
       @lock = Mutex.new
     end
 
@@ -97,35 +101,26 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
 
     # Runs the block with a request's images ({index => bytes}, from ids)
-    # available to encode, and drops their embeddings afterwards.
+    # available to encode on this thread, and drops them afterwards.
     def with(pending)
-      @pending = pending
+      @lock.synchronize { @requests[Thread.current] = Request.new(pending, {}) }
       yield
     ensure
-      @pending = nil
-      @lock.synchronize { @by_index.each_value { |image| image.embeddings = nil } }
-    end
-
-    # The running request's images with what is encoded of them, for another
-    # request to run in between.
-    def state = [@pending, @lock.synchronize { @by_index.slice(*@pending&.keys).transform_values(&:dup) }]
-
-    def state=(state)
-      @pending, images = state
-      @lock.synchronize { images.each { |index, image| (@by_index[index] ||= image).embeddings ||= image.embeddings } }
+      @lock.synchronize { @requests.delete(Thread.current) }
     end
 
     # Before prefilling ids from position from: encodes the images whose
     # tokens are there and that are not encoded yet. Returns how many.
     def encode(ids, from = 0)
+      request = self.request
       indices = ids.drop(from).select(&:negative?).map { |id| (-id - 1) / SPAN }.uniq
       todo = indices.map { |index| @by_index.fetch(index) { raise KeyError, 'the image is no longer known' } }
-                    .reject(&:embeddings)
+                    .reject { |image| request&.embeddings&.key?(image.index) }
       todo.each do |image|
-        bytes = @pending&.[](image.index) or raise KeyError, 'the request did not send this image'
+        bytes = request&.bytes&.[](image.index) or raise KeyError, 'the request did not send this image'
         embeddings, = Vision.encode(encoder, bytes)
         raise 'the encoder gave a different token count' unless embeddings.bytesize == image.count*@width*4
-        image.embeddings = embeddings
+        request.embeddings[image.index] = embeddings
       end
       todo.size
     end
@@ -139,11 +134,13 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # The embedding row of one image token (encode first).
     def row(id)
       image, i = fetch(id)
-      raise 'the image is not encoded' unless image.embeddings
-      image.embeddings.byteslice(i*@width*4, @width*4)
+      embeddings = request&.embeddings&.[](image.index) or raise 'the image is not encoded'
+      embeddings.byteslice(i*@width*4, @width*4)
     end
 
     private
+
+    def request = @lock.synchronize { @requests[Thread.current] }
 
     def encoder
       return @gpu_handle if @gpu_handle

@@ -36,7 +36,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     }
   end
 
-  attr_reader :model_id, :context_size, :default_seed, :max_output_tokens
+  attr_reader :model_id, :context_size, :default_seed, :max_output_tokens, :parallel
 
   # Options arrive as strings from the command line; Ruby callers may pass
   # numbers and symbols.
@@ -64,8 +64,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     @max_output_tokens = integer('max-output-tokens', max_output_tokens) if max_output_tokens
     raise ArgumentError, 'max-output-tokens must be positive' if @max_output_tokens && !@max_output_tokens.positive?
     @default_seed = integer('seed', seed) if seed
-    parallel = integer('parallel', parallel)
-    raise ArgumentError, 'parallel must be positive' unless parallel.positive?
+    @parallel = integer('parallel', parallel)
+    raise ArgumentError, 'parallel must be positive' unless @parallel.positive?
     storage = cache_storage.to_sym
     raise ArgumentError, 'cache-storage must be file or ram' unless %i[file ram].include?(storage)
     budget = integer('cache-size', cache_size)
@@ -90,12 +90,12 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     @image_token = Vocab.tokens(@vocab, MuseChat::IMAGE_TOKEN, true, false).fetch(0)
     @images = Images.new(mmproj, @vocab, @model.metadata.fetch('muse-glimmer.embedding_length')) if mmproj
     build = plan_memory(draft, gpu_index, requested, explicit, share_drafter)
-    if build.share && parallel > 1
+    if build.share && @parallel > 1
       raise ArgumentError, '--parallel needs a drafter that stays in GPU memory: lower --context-size or pass --disable-draft'
     end
     @context_size = build.capacity
-    @cache = MusePromptCache.new(@model, @vocab, @context_size, draft: draft, gpu_index: gpu_index, ram_mib: budget, parallel: parallel,
-                                 storage: storage, images: @images, image_token: @image_token, share_drafter: build.share, build: build)
+    @cache = MusePromptCache.new(@model, @vocab, @context_size, draft: draft, gpu_index: gpu_index, ram_mib: budget, storage: storage,
+                                 images: @images, image_token: @image_token, share_drafter: build.share, build: build)
     @cache.allocate(@defaults)
     if @images && (room = @cache.room_for_images) < @images.gpu_bytes
       @vision_off = "images are off: the image encoder needs #{@images.gpu_bytes / 2**20} MiB of GPU memory and " \
@@ -181,14 +181,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   # ends generation). Messages to self are reasoning, to commentary or the
   # user content, and to a tool (with tools in a chat) function calls. Raw
   # completions stream every token.
-  # Requests take turns by themselves (PromptCache#turn).
-  def concurrent? = true
-
-  def complete(prepared, request, limit, timings, &)
-    @cache.turn { generate(prepared, request, limit, timings, &) }
-  end
-
-  def generate(prepared, request, limit, timings)
+  def complete(prepared, request, limit, timings)
     ids, conversation, stops = prepared.ids, prepared.conversation, request.stops
     output = nil
     header = conversation ? +''.b : nil
@@ -253,9 +246,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         'stop'
       end
     end }
-    [reason, @cache.cached_tokens]
+    reason
   end
-  private :generate
 
   private
 

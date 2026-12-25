@@ -128,17 +128,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     def prepare_sampling(sampling, ids) = sampling.for_generation(@vocab, ids)
     def begin_prompt
-      @target.sampling = @sampling
       @drafter&.flush_injection
       @encode_images = !!@images
-    end
-
-    # The sampling settings and the images are the request's too.
-    def request_state = super.merge(:@sampling => @sampling, images: @images&.state)
-    def request_state=(state)
-      @images.state = state[:images] if @images
-      super(state.except(:images))
-      @target.sampling = @sampling
     end
 
     def release_device
@@ -147,8 +138,11 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
 
     def bind(sampling, _prompt_tokens)
-      @sampling = sampling
-      return if @target
+      open_graphs unless @target
+      @target.sampling = sampling
+    end
+
+    def open_graphs
       # The new graphs allocate their memory anew, so the encoder gives it up.
       @images.close_gpu if @released
       @released = false
@@ -263,7 +257,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
           from = [tail, first].max
           @drafter.inject(from, from-first, first+n-from) if first+n > from
         end
-        pause(timings)
+        yield_generation
       end
     end
 
@@ -331,7 +325,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       if @drafter
         _, _, drafted, accepted, = MuseDFlash.decode(@target, @drafter, @vocab, token, limit, @capacity, @target.widest, sampling, rng,
                                                      Random.new(seed ^ 0x85ebca6b), DFlash2::MIN_SURVIVAL,
-                                                     between: -> { pause(timings) }, &emit)
+                                                     between: method(:yield_generation), &emit)
         timings&.record_drafts(drafted, accepted)
       else
         limit.times do |i|
@@ -340,7 +334,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
           sampling = sampling.after_token(token)
           next unless i+1 < limit
           token = sampling.sample(@target.step(token), rng)
-          pause(timings)
+          yield_generation
         end
       end
     end
