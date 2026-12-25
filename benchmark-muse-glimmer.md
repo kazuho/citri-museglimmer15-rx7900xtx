@@ -115,6 +115,29 @@ With `bin/citri-bench` (20 seeds), against `986a3d5`:
 
 A simulation on recorded rounds, comparing each set of rows with the text that followed, had given 4.0% and 7.9%. In it, going to sixteen rows for 0.3 more tokens gave 0.8% and 4.7%, and never doing so 3.8% and 5.8%. A row behind others sums its keys in another order, so that logits differ in rounding, as they do between eight and sixteen rows, and greedy texts can part at near-ties.
 
+### The likeliest tree
+
+The cutoffs above (`MIN_SURVIVAL`, `LONG_SURVIVAL` and `WIDE_GAIN`) are now used only for requests with penalties, which still verify one drawn chain; `WIDE_GAIN` is gone. Other rounds draw nothing from the drafter. From the anchor alone, `DFlash2.tree` takes again and again the token with the highest chance among those that follow a token already taken, a token's chance being the product along its path. The target draws each token itself, and the round goes on while the tree holds it.
+
+The drafter is surer than it is right: at later positions, of the tokens it gives 43% to, 23% are the target's, and of those at 91%, 62%. The chances are therefore corrected by odds = scale × odds^power, fitted to 8,500 recorded rounds of nine prompts (`DFlash2::TRUST`). Leaving a prompt out of the fit changes its simulated speed by 0.15%, and without the correction the tree is no faster than the cutoffs.
+
+Sixteen rows run when the tokens they are expected to add exceed their extra time at the reply's tokens per ms so far. The extra time comes from the times measured at 300, 3,000, 15,000 and 56,000 positions (1.6, 1.9, 2.2 and 3.4 ms), not from a clock, so that a request always makes the same rounds.
+
+Against the cutoffs with branches (`2950fbf`), seven short prompts, ten seeds of 400 tokens at temperature 1 and one greedy reply of up to 1,000 tokens (tokens/s):
+
+| Prompt | Cutoffs, temp. 1 | Tree, temp. 1 | Cutoffs, greedy | Tree, greedy |
+| --- | ---: | ---: | ---: | ---: |
+| Code | 175.0 | 178.7 | 249.6 | 263.9 |
+| Math | 237.1 | 237.2 | 278.0 | 315.6 |
+| Prose | 112.8 | 115.7 | 113.0 | 121.4 |
+| Japanese | 90.8 | 94.2 | 90.0 | 95.2 |
+| SQL | 184.2 | 203.7 | 218.7 | 241.4 |
+| Story | 103.0 | 103.4 | 105.4 | 118.7 |
+| JSON | 388.7 | 389.6 | 405.6 | 395.1 |
+| Mean gain | | +2.8 ± 1.0% | | +7.4% |
+
+With `bin/citri-bench` (20 seeds) Python takes 175.5 ± 13.9 tokens/s and English 152.2 ± 11.9, from 174.7 ± 21.2 and 146.3 ± 9.1.
+
 ### What sixteen rows cost
 
 At 52,000 positions sixteen rows took 24.7 ms where eight took 21.4. Removing each kind of step: full attention 1.6 ms of the difference, the matrices 0.9, sliding-window attention 0.5, the small steps 0.2. Full attention then runs at 61 TFLOPS, the rate of prompt batches, so that part is arithmetic. Two changes help:
