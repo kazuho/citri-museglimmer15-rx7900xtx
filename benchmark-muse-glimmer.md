@@ -115,6 +115,17 @@ With `bin/citri-bench` (20 seeds), against `986a3d5`:
 
 A simulation on recorded rounds, comparing each set of rows with the text that followed, had given 4.0% and 7.9%. In it, going to sixteen rows for 0.3 more tokens gave 0.8% and 4.7%, and never doing so 3.8% and 5.8%. A row behind others sums its keys in another order, so that logits differ in rounding, as they do between eight and sixteen rows, and greedy texts can part at near-ties.
 
+### What sixteen rows cost
+
+At 52,000 positions sixteen rows took 24.7 ms where eight took 21.4. Removing each kind of step: full attention 1.6 ms of the difference, the matrices 0.9, sliding-window attention 0.5, the small steps 0.2. Full attention then runs at 61 TFLOPS, the rate of prompt batches, so that part is arithmetic. Two changes help:
+
+- Verifications split sliding-window attention 12 ways instead of 27: eight rows take 19.66 ms from 19.75 and sixteen 21.44 from 21.59 (2,000 positions). The sums then round differently.
+- Sixteen rows project the attention gate beside full attention, as fewer rows already did: 24.64 ms from 24.82 (52,000 positions), with the same output.
+
+With the benchmark above this takes 0.1 to 0.2 ms off a round (Python 26.3 ms, English 26.0); the rates, 174.7 ± 21.2 and 146.3 ± 9.1, differ from those above mostly by the texts drawn.
+
+Tried without enough gain: prompt batches' two-role kernel for sixteen rows (no gain with eight waves, 0.15 ms with sixteen). The drafter overstates deep branches (at the seventh token it says 11% and 6% come true), but ranking branches by corrected chances changed recorded rounds by less than about 1% either way.
+
 ### Weight layout
 
 Q4_K holds a scale and a minimum for each of a super-block's eight blocks, 16 bytes per 256 weights. In Muse Glimmer's INT4 files, and in unsloth's Q4_K_M drafter, the eight are equal, and the kernels need only two FP16 products. Computing those at load takes 132 words per 1,024 weights instead of 144, with the same results and 1.3 GiB less VRAM. A first version kept the tiles of 32 blocks ("132-word tiles" below); the engine, since `89e5766`, stores sixteen rows side by side at the same size (`citri_row_strips`; below). Q4_K that cannot be recoded runs from GGUF-sized tiles, with `--disable-recode`. Verification:

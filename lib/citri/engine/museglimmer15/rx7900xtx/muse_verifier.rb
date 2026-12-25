@@ -54,14 +54,14 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     # Up to eight token rows, the attention gate's projection runs beside
     # attention instead of with Q, K and V: only the merge after attention
-    # reads the gate. (With muse_verify_int8's 16 rows this gains nothing.)
+    # reads the gate. Sixteen rows gain from it only over full caches.
     # It precedes attention here, without a barrier, so that placement keeps
     # the operands of both apart; schedule_prompt_attention swaps the two.
     def prompt_operations
-      return super unless @batch.between?(2, 8)
-      ops = super.dup
       @gates_beside_attention = {}
-      ops.select { |kernel, _, _| kernel == 1 }.each do |attention|
+      return super unless @batch.between?(2, 16)
+      ops = super.dup
+      ops.select { |kernel, _, args| kernel == 1 && (@batch <= 8 || args[10].zero?) }.each do |attention|
         at = ops.index { |op| op.equal?(attention) }
         gate = ops[at+1][2][2]
         from = ops[0...at].rindex { |kernel, _, args| kernel.is_a?(Integer) && kernel >= KERNELS.size && args[2] == gate }
@@ -75,10 +75,18 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       ops
     end
 
+    # A few rows over a sliding window are little work, of which 96-position
+    # splits leave each workgroup too small a part.
+    SHORT_RING_SPLITS = 12
+    def prompt_tiles(args)
+      return super if @batch > 16 || args[10].zero?
+      [super, SHORT_RING_SPLITS].min
+    end
+
     # Attention is recorded first: it starts at once, and the gate's
     # workgroups fill the GPU around it.
     def schedule_prompt_attention(groups, args, heads, merge)
-      return super unless @batch.between?(2, 8) && @gates_beside_attention.key?(args.object_id)
+      return super unless @gates_beside_attention.key?(args.object_id)
       gate = @prompt_dispatches.pop
       at = @prompt_dispatches.size
       super
