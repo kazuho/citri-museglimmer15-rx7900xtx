@@ -69,30 +69,32 @@ class DFlash2Test < Minitest::Test
     def row(before) = (0...TOKENS).zip(@target[before.last(2)]).flatten.pack('L<e'*TOKENS)
 
     # The emitted tokens of one round from the anchor.
-    def round(anchor, sampling, rng, draft_rng, wide)
-      proposals = M::DFlash2.propose(self, 0, anchor, 8, sampling, draft_rng, 0.1)
-      ids, parents = M::DFlash2.branch(@lattice, proposals, sampling, wide)
+    def round(anchor, sampling, rng, wide)
+      pace = M::DFlash2::Pace.new
+      pace.add(0, 1e9) if wide # any extra token pays
+      ids, parents = M::DFlash2.tree(self, 0, anchor, wide ? 16 : 8, sampling, pace)
+      @widths = (@widths || []) | [ids.size]
       texts = [[0, anchor]]
       ids.each_with_index { |id, i| texts << texts[parents[i+1]]+[id] }
       rows = texts.map { |text| row(text) }
-      good, id, sampling = M::DFlash2.accept(proposals, rows.first(1+proposals.size), sampling, rng)
-      path, id, = M::DFlash2.follow(ids, parents, rows, good, id, sampling, rng)
+      _, id, sampling = M::DFlash2.accept([], rows.first(1), sampling, rng)
+      path, id, = M::DFlash2.follow(ids, parents, rows, 0, id, sampling, rng)
       @followed = @followed.to_i + path.size
-      ids.first(good)+path.map { |r| ids[r-1] }+[id]
+      path.map { |r| ids[r-1] }+[id]
     end
 
-    attr_reader :followed
+    attr_reader :followed, :widths
   end
 
-  def test_branches_keep_the_distribution
+  def test_trees_keep_the_distribution
     toy = Toy.new
     sampling = M::Sampling.new(temperature: 1.0, top_p: 1.0)
     [false, true].each do |wide|
-      rng, draft_rng = Random.new(3), Random.new(4)
+      rng = Random.new(3)
       n = 10_000
       counts = Hash.new(0)
       n.times do
-        text = toy.round(1, sampling, rng, draft_rng, wide)
+        text = toy.round(1, sampling, rng, wide)
         # Rounds end after any number of tokens: complete the text to three
         # tokens from the target itself.
         text << sampling.sample(toy.row([0, 1]+text), rng) while text.size < 3
@@ -108,20 +110,33 @@ class DFlash2Test < Minitest::Test
       assert_operator chi, :<, 103, "wide: #{wide}"
     end
     assert_operator toy.followed, :>, 1_000
+    assert_equal [7, 15], toy.widths
   end
 
-  def test_branches_fill_the_empty_rows
-    drafter = Drafter.new([0.5]*7)
-    greedy = M::Sampling.new(temperature: 0)
-    raw = drafter.lattice
-    proposals = M::DFlash2.propose(drafter, 0, 1, 16, greedy, Random.new(1), 0.1)
-    ids, parents = M::DFlash2.branch(raw, proposals, greedy, false)
-    assert_equal [100, 101, 102], ids.first(3)
-    assert_equal [nil, 0, 1, 2], parents.first(4)
-    assert_equal [7, 8], [ids.size, parents.size]
-    # The drawn path goes on (0.0625), then come the anchor's other tokens (0.033).
-    assert_equal [[103, 1000, 1001], [3, 0, 0]], [ids[3, 3], parents[4, 3]]
-    full = M::DFlash2.propose(Drafter.new([0.95]*15), 0, 1, 8, greedy, Random.new(1), 0.1)
-    assert_equal full.map(&:first), M::DFlash2.branch(raw, full, greedy, true).first
+  def tree(confidences, pace: M::DFlash2::Pace.new, width: 16)
+    drafter = Drafter.new(confidences)
+    ids, parents, = M::DFlash2.tree(drafter, 0, 1, width, M::Sampling.new(temperature: 0), pace)
+    [ids, parents, drafter.rests]
+  end
+
+  def test_a_tree_takes_the_likeliest_token_that_follows_it
+    # Trusted chances: 0.26 for 100, then 0.12 for 101 and 0.055 for 102; 103
+    # has 0.025, less than the anchor's other tokens with 0.050 each.
+    ids, parents, = tree([0.4]+[0.8]*6, width: 8)
+    assert_equal [[100, 101, 102, 1000, 1001, 1002, 1003], [nil, 0, 1, 2, 0, 0, 0, 0]], [ids, parents]
+    # Every token follows a row before its own.
+    ids, parents, = tree([0.3]*7, width: 8)
+    assert_equal 7, ids.size
+    parents.drop(1).each_with_index { |parent, i| assert_operator parent, :<=, i }
+  end
+
+  def test_sixteen_rows_must_pay_for_their_time
+    ids, parents, rests = tree([0.99]*15)
+    assert_equal [(100...115).to_a, [nil, *0...15], 1], [ids, parents, rests]
+    assert_equal 7, tree([0.99]*15, width: 8).first.size
+    # At a pace that few tokens reach, they do not pay.
+    fast = M::DFlash2::Pace.new
+    fast.add(1e9, 1e8)
+    assert_equal [7, 0], tree([0.99]*15, pace: fast).values_at(0, 2).then { |a, b| [a.size, b] }
   end
 end

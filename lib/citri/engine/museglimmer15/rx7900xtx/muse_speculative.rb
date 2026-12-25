@@ -131,8 +131,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
   # The DFlash2 rounds after the first sampled token (the anchor): the
   # drafter forecasts a block after each anchor, and the target verifies
-  # the anchor and up to width-1 proposals in one pass (seven, or in a long
-  # round up to fifteen: see DFlash2::LONG_SURVIVAL). Yields each emitted
+  # the anchor and a tree of the likeliest tokens after it in one pass (seven
+  # tokens or fifteen, up to width-1: see DFlash2.tree). Yields each emitted
   # token, at most limit, and stops at an end-of-generation token. The
   # anchor's deferred injection must be pending in the drafter.
   module MuseDFlash
@@ -146,17 +146,21 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         emitted += 1
         emitted < limit
       end
+      pace = DFlash2::Pace.new
       live = emit.call(anchor)
       while live
         sampling = sampling.after_token(anchor)
         pos = v.position
         t = clock.call
         fits = [width, 8].find { |w| w <= width && pos+w <= capacity }
-        lattice = nil
-        proposals = fits ? DFlash2.propose(d, pos, anchor, fits, sampling, draft_rng, min_survival) { |raw| lattice = raw } : []
-        ids, parents = proposals.map(&:first), nil
-        # Penalties count the tokens before each row, for a chain of rows.
-        ids, parents = DFlash2.branch(lattice, proposals, sampling, fits > 8) if fits && !sampling.penalties?
+        proposals, ids, parents = [], [], nil
+        if fits && sampling.penalties?
+          # Penalties count the tokens before each row, for a chain of rows.
+          proposals = DFlash2.propose(d, pos, anchor, fits, sampling, draft_rng, min_survival)
+          ids = proposals.map(&:first)
+        elsif fits
+          ids, parents, ms = DFlash2.tree(d, pos, anchor, fits, sampling, pace)
+        end
         elapsed[:draft] += clock.call-t
         t = clock.call
         rows = v.verify([anchor]+ids, parents: parents)
@@ -166,6 +170,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         if parents
           more, next_id, sampling = DFlash2.follow(ids, parents, rows, good, next_id, sampling, rng)
           path += more
+          pace.add(path.size+1, ms)
         end
         v.commit([0]+path)
         good = path.size
@@ -175,7 +180,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         rounds += 1
         if rounds == 20 && ENV['CITRI_PROFILE_DRAFT']
           d.times.sort_by { |_, ms| -ms }.each { |name, ms| warn 'draft GPU %-50s %8.3f ms' % [name, ms] }
-          if proposals.size == width-1
+          if ids.size == width-1
             v.verification_times(width).sort_by { |_, ms| -ms }.each { |name, ms| warn "verify #{width} GPU %-50s %8.3f ms" % [name, ms] }
           end
         end
