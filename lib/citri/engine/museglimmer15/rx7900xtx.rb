@@ -181,6 +181,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   # ends generation). Messages to self are reasoning, to commentary or the
   # user content, and to a tool (with tools in a chat) function calls. Raw
   # completions stream every token.
+  # Requests take turns by themselves (PromptCache#turn).
+  def concurrent? = true
+
   def complete(prepared, request, limit, timings, &)
     @cache.turn { generate(prepared, request, limit, timings, &) }
   end
