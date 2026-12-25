@@ -31,6 +31,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       '--repetition-penalty N' => 'Repetition penalty for recent tokens (default 1)',
       '--enable-tolerant-tool-calls' => 'Also accept function calls that differ from the template\'s format (default: return them as text)',
       '--parallel N' => 'Requests that take turns; more wait (default 1)',
+      '--cache-sessions N' => 'Deprecated, has no effect: --cache-size alone limits the prompt cache',
       '--cache-storage MODE' => 'Prompt cache storage: file or ram (default ram)',
       '--cache-size MIB' => 'Prompt cache budget in MiB (default 4096)'
     }
@@ -44,7 +45,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   # when everything fits (for tests).
   def initialize(model: Models::DEFAULT, context_size: nil, gpu: nil, draft: nil, vision: nil, mmproj: nil, model_id: nil, max_output_tokens: nil, seed: nil,
                  reasoning: MuseSampling::DEFAULT_EFFORT, temperature: nil, reasoning_temperature: nil, top_p: nil, top_k: nil,
-                 min_p: nil, presence_penalty: nil, repetition_penalty: nil, parallel: 1, cache_storage: :ram, cache_size: 4096,
+                 min_p: nil, presence_penalty: nil, repetition_penalty: nil, parallel: 1, cache_sessions: nil, cache_storage: :ram, cache_size: 4096,
                  tolerant_tool_calls: false, recode: nil, share_drafter: false)
     explicit = !context_size.nil?
     @context_size = integer('context-size', context_size) if explicit
@@ -66,6 +67,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     @default_seed = integer('seed', seed) if seed
     @parallel = integer('parallel', parallel)
     raise ArgumentError, 'parallel must be positive' unless @parallel.positive?
+    warn 'warning: --cache-sessions is deprecated and has no effect; --cache-size limits the prompt cache' if cache_sessions
     storage = cache_storage.to_sym
     raise ArgumentError, 'cache-storage must be file or ram' unless %i[file ram].include?(storage)
     budget = integer('cache-size', cache_size)
