@@ -134,9 +134,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   # the anchor and a tree of the likeliest tokens after it in one pass (seven
   # tokens or fifteen, up to width-1: see DFlash2.tree). Yields each emitted
   # token, at most limit, and stops at an end-of-generation token. The
-  # anchor's deferred injection must be pending in the drafter.
+  # anchor's deferred injection must be pending in the drafter. between is
+  # called between rounds, and may save the state of both and restore it.
   module MuseDFlash
-    def self.decode(v, d, vocab, anchor, limit, capacity, width, sampling, rng, draft_rng, min_survival)
+    def self.decode(v, d, vocab, anchor, limit, capacity, width, sampling, rng, draft_rng, min_survival, between: nil)
       clock = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
       rounds = emitted = proposed = accepted = 0
       elapsed = Hash.new(0.0)
@@ -189,6 +190,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         path.each { |row| live = emit.call(ids[row-1]); break unless live }
         anchor = next_id
         live = emit.call(anchor) if live
+        between&.call if live
       end
       [rounds, emitted, proposed, accepted, elapsed]
     end

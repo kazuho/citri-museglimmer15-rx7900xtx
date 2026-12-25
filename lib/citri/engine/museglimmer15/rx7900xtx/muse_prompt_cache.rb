@@ -133,6 +133,14 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @encode_images = !!@images
     end
 
+    # The sampling settings and the images are the request's too.
+    def request_state = super.merge(:@sampling => @sampling, images: @images&.state)
+    def request_state=(state)
+      @images.state = state[:images] if @images
+      super(state.except(:images))
+      @target.sampling = @sampling
+    end
+
     def release_device
       @lifetime&.close
       @lifetime = nil
@@ -251,9 +259,11 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
           end
           raise
         end
-        next unless @drafter
-        from = [tail, first].max
-        @drafter.inject(from, from-first, first+n-from) if first+n > from
+        if @drafter
+          from = [tail, first].max
+          @drafter.inject(from, from-first, first+n-from) if first+n > from
+        end
+        pause(timings)
       end
     end
 
@@ -320,14 +330,17 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       timings&.finish_prompt
       if @drafter
         _, _, drafted, accepted, = MuseDFlash.decode(@target, @drafter, @vocab, token, limit, @capacity, @target.widest, sampling, rng,
-                                                     Random.new(seed ^ 0x85ebca6b), DFlash2::MIN_SURVIVAL, &emit)
+                                                     Random.new(seed ^ 0x85ebca6b), DFlash2::MIN_SURVIVAL,
+                                                     between: -> { pause(timings) }, &emit)
         timings&.record_drafts(drafted, accepted)
       else
         limit.times do |i|
           break if Vocab.eog?(@vocab, token)
           yield token
           sampling = sampling.after_token(token)
-          token = sampling.sample(@target.step(token), rng) if i+1 < limit
+          next unless i+1 < limit
+          token = sampling.sample(@target.step(token), rng)
+          pause(timings)
         end
       end
     end

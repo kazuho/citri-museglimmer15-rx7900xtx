@@ -106,6 +106,15 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @lock.synchronize { @by_index.each_value { |image| image.embeddings = nil } }
     end
 
+    # The running request's images with what is encoded of them, for another
+    # request to run in between.
+    def state = [@pending, @lock.synchronize { @by_index.slice(*@pending&.keys).transform_values(&:dup) }]
+
+    def state=(state)
+      @pending, images = state
+      @lock.synchronize { images.each { |index, image| (@by_index[index] ||= image).embeddings ||= image.embeddings } }
+    end
+
     # Before prefilling ids from position from: encodes the images whose
     # tokens are there and that are not encoded yet. Returns how many.
     def encode(ids, from = 0)

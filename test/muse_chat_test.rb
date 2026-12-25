@@ -97,6 +97,7 @@ class MuseChatTest < Minitest::Test
     model = Struct.new(:metadata).new({'general.sampling.temp'=>1.0})
     server.instance_variable_set(:@model, model)
     cache = Struct.new(:cached_tokens).new(0)
+    def cache.turn = yield
     generate = lambda do |ids, limit, timings:, **, &emit|
       timings.start_prompt(ids.size, 0)
       timings.finish_prompt
