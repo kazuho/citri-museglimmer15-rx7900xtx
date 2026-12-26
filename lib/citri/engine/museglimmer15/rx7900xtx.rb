@@ -89,8 +89,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     @model_id = model_id || @model.metadata.fetch('general.name', File.basename(model, '.gguf'))
     @draft = draft
     @vocab = Vocab.open(model)
+    specials = Vocab.specials(@vocab)
+    @special_sizes = specials.to_h { |id, text, _| [id, text.bytesize] }
     # Longest first, the order in which llama.cpp matches them.
-    @specials = Chat.index_specials(Vocab.specials(@vocab).sort_by { |_, text, _| -text.bytesize })
+    @specials = Chat.index_specials(specials.sort_by { |_, text, _| -text.bytesize })
     @message_start, @message_body, @message_end, @turn_end = %w[<|start|> <|message|> <|eom|> <|eot|>].map { |s| Vocab.tokens(@vocab, s, true, false).fetch(0) }
     @image_token = Vocab.tokens(@vocab, MuseChat::IMAGE_TOKEN, true, false).fetch(0)
     @images = Images.new(mmproj, @vocab, @model.metadata.fetch('muse-glimmer.embedding_length')) if mmproj
@@ -169,8 +171,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   end
 
   # images: the request's image bytes by index (Images#ids), encoded only
-  # if prefill reaches them.
-  Prepared = Struct.new(:ids, :sampling, :conversation, :images) do
+  # if prefill reaches them. text and offset: a chat's rendered prompt, and
+  # where its tokens start in it, for the prompt cache.
+  Prepared = Struct.new(:ids, :sampling, :conversation, :images, :text, :offset) do
     def prompt_tokens = ids.size
   end
 
@@ -188,9 +191,14 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     conversation = MuseChat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto'), reasoning: effort) if request.chat
     text = request.chat ? conversation.prompt : data['prompt']
     raise ArgumentError, 'expected a nonempty text prompt' unless text.is_a?(String) && !text.empty?
-    ids = request.chat ? Chat.tokens(@vocab, @specials, text) : Vocab.tokens(@vocab, text)
-    ids, images = with_images(ids, conversation.images) if request.chat
-    Prepared.new(ids, sampling, conversation, images || {})
+    return Prepared.new(Vocab.tokens(@vocab, text), sampling, nil, {}) unless request.chat
+    # Only what follows the beginning of an earlier prompt needs tokenizing.
+    known, size = request.reuse ? @cache.known_tokens(text) : [[], 0]
+    ids = known + Chat.tokens(@vocab, @specials, text, start: size)
+    limit = ids.index(@image_token) unless conversation.images.empty?
+    ids, images = with_images(ids, conversation.images)
+    offset = Chat::Offsets.new(@vocab, @special_sizes, text, ids, known: known.size, size: size, limit: limit)
+    Prepared.new(ids, sampling, conversation, images, text, offset)
   end
 
   # A Muse Glimmer turn is a series of messages, each a header naming its
@@ -237,7 +245,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       # the text of messages has none.
       system_end = ids.index(@turn_end)&.succ if conversation
       @cache.generate(ids, limit, sampling: prepared.sampling, seed: request.seed, reuse: request.reuse, system_end: system_end,
-                      timings: timings) do |id|
+                      text: prepared.text, offset: prepared.offset, timings: timings) do |id|
         timings.record_token
         if conversation && id == @message_body && header
           recipient = header.force_encoding('UTF-8').scrub[/\bto=(\S+)/, 1] || 'user'

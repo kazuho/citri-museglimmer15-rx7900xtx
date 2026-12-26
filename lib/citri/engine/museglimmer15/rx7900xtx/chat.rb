@@ -115,8 +115,13 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # message text only user-defined tokens are matched, as llama.cpp does when
     # not parsing special tokens, so that a message can mention <|im_end|>
     # without ending itself. Without such mentions, the tokens are those of the
-    # unmarked prompt tokenized whole.
-    def self.tokens(vocab, specials, marked)
+    # unmarked prompt tokenized whole. start: the byte of the prompt to start
+    # at, when the tokens before it are known.
+    def self.tokens(vocab, specials, marked, start: 0)
+      if start.positive?
+        rest = marked.byteslice(start..)
+        marked = inside_message?(marked, start) ? OPEN + rest : rest
+      end
       text = +''.b
       spans = []
       position = 0
@@ -155,14 +160,57 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
           out
         end
       end
-      ids = Vocab.tokens(vocab, 'a', true, true)
-      bare = Vocab.tokens(vocab, 'a', false, false)
-      cut = ids.each_cons(bare.size).find_index(bare) || 0
-      head, tail = ids.first(cut), ids.drop(cut + bare.size)
+      head, tail = tokens_around(vocab)
+      head = [] if start.positive?
       head + pieces.flat_map do |piece|
         next [piece] if piece.is_a?(Integer)
         Vocab.tokens(vocab, text.byteslice(piece[0], piece[1] - piece[0]).force_encoding(Encoding::UTF_8), false, false)
       end + tail
+    end
+
+    # The tokens that the vocabulary adds before and after a text.
+    def self.tokens_around(vocab)
+      ids = Vocab.tokens(vocab, 'a', true, true)
+      bare = Vocab.tokens(vocab, 'a', false, false)
+      cut = ids.each_cons(bare.size).find_index(bare) || 0
+      [ids.first(cut), ids.drop(cut + bare.size)]
+    end
+
+    # Whether the byte is in message text.
+    def self.inside_message?(marked, byte)
+      return false if byte.zero?
+      (marked.rindex(OPEN, byte-1) || -1) > (marked.rindex(CLOSE, byte-1) || -1)
+    end
+
+    # Finds the byte of a rendered prompt where one of its tokens starts, for
+    # the prompt cache. special_sizes: the bytes of the special tokens by ID.
+    # known, size: a number of tokens and where the next one starts, to count
+    # from; each answer takes their place. limit: the last token that it can
+    # tell of (an image's first).
+    class Offsets
+      def initialize(vocab, special_sizes, marked, ids, known: 0, size: 0, limit: nil)
+        @vocab, @special_sizes, @marked, @ids = vocab, special_sizes, marked, ids
+        @known, @size, @limit = known, size, limit || ids.size
+      end
+
+      # Nil in the middle of a character too.
+      def call(n)
+        return if n > @limit
+        # The tokens before the text are none of its bytes.
+        from, byte = n >= @known && @known.positive? ? [@known, @size] : [Chat.tokens_around(@vocab).first.size, 0]
+        return if n < from
+        left = @ids[from...n].sum { |id| @special_sizes[id] || Vocab.piece(@vocab, id).bytesize }
+        inside = Chat.inside_message?(@marked, byte)
+        while (mark = @marked.index(inside ? CLOSE : OPEN, byte)) && byte+left > mark
+          left -= mark-byte
+          byte = mark+1
+          inside = !inside
+        end
+        byte += left
+        return if byte < @marked.bytesize && @marked.getbyte(byte) & 0xC0 == 0x80
+        @known, @size = n, byte
+        byte
+      end
     end
 
     def parse_call(text)

@@ -129,6 +129,7 @@ class MuseChatTest < Minitest::Test
       tokens.each(&emit)
     end
     cache.define_singleton_method(:generate, generate)
+    cache.define_singleton_method(:known_tokens) { |_| [[], 0] }
     server.instance_variable_set(:@cache, cache)
     env = Rack::MockRequest.env_for('/v1/chat/completions', method: 'POST', 'CONTENT_TYPE' => 'application/json',
                                     input: JSON.generate(messages: [{role: 'user', content: 'Hi'}], tools: tools))
@@ -164,6 +165,37 @@ class MuseChatTest < Minitest::Test
       prepared = Citri::Engine::MuseGlimmer15::RX7900XTX::Prepared.new([1, 2, 903, 4, 903, 5], nil, conversation, {})
       server.complete(prepared, Citri::OpenAI::Request.new(stops: [], reuse: true), 0, Citri::OpenAI::Timings.new) {}
       assert_equal [expected], [given]
+    end
+  end
+
+  # A tokenizer of bytes, with a token before the text.
+  BYTES = ->(_, text, add, _) { add ? [500, *text.bytes] : text.bytes }
+
+  # From any token on, the rest of a prompt tokenizes as in the whole.
+  def test_tokens_from_an_offset
+    chat = Citri::Engine::MuseGlimmer15::RX7900XTX::Chat
+    vocab = Citri::Engine::MuseGlimmer15::RX7900XTX::Vocab
+    specials = [[500, '<|begin|>', false], [300, '<|start|>', false], [301, '<|eot|>', false], [302, '<|image|>', true]]
+    sizes = specials.to_h { |id, text, _| [id, text.bytesize] }
+    open, close = chat::OPEN, chat::CLOSE
+    marked = '<|start|>a'.b + open + '本<|eot|><|image|>x'.b + close + '<|eot|>'.b + open + close + open + 'y'.b + close + '<|start|>b'.b
+    vocab.stub(:tokens, BYTES) do
+      vocab.stub(:piece, ->(_, id) { id.chr }) do
+        whole = chat.tokens(nil, specials, marked)
+        offsets = chat::Offsets.new(nil, sizes, marked, whole)
+        cuts = (0..whole.size).to_h { |n| [n, offsets.call(n)] }
+        # Not before the first token, nor in 本.
+        assert_equal [0, 4, 5], cuts.select { |_, byte| byte.nil? }.keys
+        cuts.compact.each do |n, byte|
+          next if byte.zero?
+          assert_equal whole, whole.first(n) + chat.tokens(nil, specials, marked, start: byte), n
+          # Counting on from there is the same.
+          later = chat::Offsets.new(nil, sizes, marked, whole, known: n, size: byte)
+          assert_equal cuts, (0..whole.size).to_h { |i| [i, later.call(i)] }
+        end
+        limited = chat::Offsets.new(nil, sizes, marked, whole, limit: 6)
+        assert_equal [cuts[6], nil], [limited.call(6), limited.call(7)]
+      end
     end
   end
 
