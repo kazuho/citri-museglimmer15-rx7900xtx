@@ -70,7 +70,7 @@ begin
 rescue LoadError => e
   abort "#{e.message} (gem install citri, or set RUBYLIB to the lib directory of a checkout of the citri core)"
 end
-abort 'citri 0.1.4 or later is required' unless Citri::OpenAI::Timings.method_defined?(:record_drafts)
+abort 'citri 0.2.0 or later is required' unless Citri::PromptCache.method_defined?(:resident_sessions)
 Muse = Citri::Engine::MuseGlimmer15::RX7900XTX
 options[:model] ||= Muse::Models.resolve(Muse::Models::DEFAULT, false, false, nil).first
 draft = options.fetch(:draft, File.join(File.dirname(options[:model]), "dflash-#{File.basename(options[:model])}")) if mode == 'dflash'
@@ -141,7 +141,7 @@ else
   # The rounds and their times, which the server's timings do not carry.
   rounds = nil
   Muse::MuseDFlash.singleton_class.prepend(Module.new do
-    define_method(:decode) { |*args, &emit| rounds = super(*args, &emit) }
+    define_method(:decode) { |*args, **options, &emit| rounds = super(*args, **options, &emit) }
   end)
   # One checkpoint, at the prompt's end, to decode from again: others would
   # only slow prefill.

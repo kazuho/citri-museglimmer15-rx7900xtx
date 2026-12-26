@@ -87,17 +87,18 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @kv_layout.sum { |_,stride,ratio| (tokens/ratio)*stride*4 }
     end
 
-    # RAM keeps one string per range. A file packs the ranges consecutively,
-    # so a prefix restore must skip the unused suffix of each saved range.
-    def transfer_kv(ctx, tokens, kv, stored_tokens, pos)
+    # The K/V of positions from...tokens. RAM keeps one string per range. A
+    # file packs the ranges consecutively.
+    def transfer_kv(ctx, tokens, kv, stored_tokens, pos, from = 0)
       file = kv.is_a?(File)
       @kv_layout.each do |offset,stride,ratio|
-        n = (tokens/ratio)*stride*4
+        first = (from/ratio)*stride*4
+        n = (tokens/ratio)*stride*4 - first
         data = file ? kv.fileno : kv[pos]
-        result = Compute.transfer_kv(ctx,offset*4,@kv_scratch.first*4,@kv_scratch.last*4,n,
+        result = Compute.transfer_kv(ctx,offset*4+first,@kv_scratch.first*4,@kv_scratch.last*4,n,
                                      data,file ? pos : nil,!!stored_tokens)
         kv << result unless file || stored_tokens
-        pos += file ? ((stored_tokens || tokens)/ratio)*stride*4 : 1
+        pos += file ? n : 1
       end
       pos
     end
@@ -111,7 +112,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     # shared: contexts on the same device whose arenas the shaders read at
     # bindings 1, 2, ... (the first one's device is used). region: a
-    # SharedRegion that places part or all of this arena (resident only).
+    # SharedRegion or SessionSlots, or an array of them, that places part or all of this arena (resident only).
     def run(resident: false, previous: nil, gpu_index: nil, readback: true, last_prompt_lane: nil, lifetime: nil, shared: [],
             region: nil)
       paths = [decode_shader, attention_shader, 'prepare'].map { |k| shader_path(k) }
@@ -161,9 +162,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         arena[@table_offset*4, @tables.bytesize] = @tables
         @zero.each { |offset, n| arena[offset * 4, n * 4] = "\0" * (n * 4) }
         if resident
-          region&.place(self, ctx, lifetime)
+          regions = [region].flatten.compact
+          regions.each { |r| r.place(self, ctx, lifetime) }
           Compute.check(@owner ? Compute.upload_region(ctx,@owner.ctx,@region_start*4) : Compute.upload(ctx))
-          region&.keep(self, ctx)
+          regions.each { |r| r.keep(self, ctx) }
           ranges = [[@position,@batch]] + extra_inputs.map { |addr,n| [addr,n*@batch] }
           ranges << [@input,input_width*@batch] unless previous
           ranges << [@output,@output_size*@batch] if readback

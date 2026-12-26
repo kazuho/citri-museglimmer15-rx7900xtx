@@ -14,15 +14,15 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # With a lifetime (the server's), the drafter outlives the block and can
     # save and restore its K/V rings.
     # graph: the MuseDrafter, when the caller built it (for a SharedRegion,
-    # region:).
-    def self.open(draft, target, capacity, verifier, lifetime: nil, graph: nil, region: nil)
+    # region:). slots: the SessionSlots, if there are several.
+    def self.open(draft, target, capacity, verifier, lifetime: nil, graph: nil, region: nil, slots: nil)
       contexts, offsets = verifier.tap_sources.transpose
       graph ||= MuseDrafter.new(draft, target, capacity, sources: offsets)
       raise ArgumentError, "the drafter's sources are not the verifier's taps" unless graph.sources == offsets
       embedding = Weights::MappedRows.new(target.path, target.tensors.fetch('token_embd.weight'))
       lifetime&.defer { embedding.close }
-      graph.run(resident: true, shared: contexts, lifetime: lifetime, region: region) do |ctx, arena, _|
-        yield new(graph, ctx, arena, embedding)
+      graph.run(resident: true, shared: contexts, lifetime: lifetime, region: [region, slots]) do |ctx, arena, _|
+        yield new(graph, ctx, arena, embedding, slots)
       end
     ensure
       embedding&.close unless lifetime
@@ -35,7 +35,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     # The K/V rings after the committed rows, including a deferred set, as
     # [ranges, nil] for the prompt cache.
-    def snapshot
+    def snapshot(slot: nil)
+      @slots&.use(slot) if slot
       flush_injection
       Compute.check(Compute.run_chain([@ctx], 1, Compute::SAVE_STATE))
       [Compute.read_state(@arena, @graph.state_ranges), nil]
@@ -43,7 +44,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     # Rings from a snapshot, or cleared (nil): a cleared drafter sees no
     # context until rows are injected again.
-    def rewind(snapshot)
+    def rewind(snapshot, slot: nil)
+      @slots&.use(slot) if slot
       @pending = nil
       Compute.write_state(@arena, @graph.state_ranges, snapshot&.first)
       Compute.check(Compute.run_chain([@ctx], 1, Compute::LOAD_STATE))
@@ -56,7 +58,12 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       forecast(pending, pending[0], 0, MuseDrafter::INJECT_MODE) if pending
     end
 
-    def initialize(graph, ctx, arena, embedding)
+    # The rows to inject are in memory that all sessions use.
+    def leave_slot(_slot) = flush_injection
+    def enter_slot(_slot); end
+
+    def initialize(graph, ctx, arena, embedding, slots = nil)
+      (@slots = slots)&.join(self)
       @graph, @ctx, @arena, @embedding = graph, ctx, arena, embedding
       @seconds = Hash.new(0.0)
       @pending = nil
@@ -134,9 +141,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   # the anchor and a tree of the likeliest tokens after it in one pass (seven
   # tokens or fifteen, up to width-1: see DFlash2.tree). Yields each emitted
   # token, at most limit, and stops at an end-of-generation token. The
-  # anchor's deferred injection must be pending in the drafter.
+  # anchor's deferred injection must be pending in the drafter. between is
+  # called between rounds, and may save the state of both and restore it.
   module MuseDFlash
-    def self.decode(v, d, vocab, anchor, limit, capacity, width, sampling, rng, draft_rng, min_survival)
+    def self.decode(v, d, vocab, anchor, limit, capacity, width, sampling, rng, draft_rng, min_survival, between: nil)
       clock = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
       rounds = emitted = proposed = accepted = 0
       elapsed = Hash.new(0.0)
@@ -189,6 +197,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         path.each { |row| live = emit.call(ids[row-1]); break unless live }
         anchor = next_id
         live = emit.call(anchor) if live
+        between&.call if live
       end
       [rounds, emitted, proposed, accepted, elapsed]
     end

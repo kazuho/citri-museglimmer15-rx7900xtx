@@ -93,10 +93,10 @@ class MuseChatTest < Minitest::Test
   def reply(tokens, pieces, tools: [], tolerant: false)
     server = Citri::Engine::MuseGlimmer15::RX7900XTX.allocate
     {context_size: 4096, model_id: 'muse', reasoning: 'low', default_seed: 1, sampling_options: {}, specials: [],
-     message_start: START, message_body: BODY, message_end: ENDING, draft: nil, tolerant_tool_calls: tolerant}.each { |k, v| server.instance_variable_set(:"@#{k}", v) }
+     message_start: START, message_body: BODY, message_end: ENDING, draft: nil, parallel: 1, tolerant_tool_calls: tolerant}.each { |k, v| server.instance_variable_set(:"@#{k}", v) }
     model = Struct.new(:metadata).new({'general.sampling.temp'=>1.0})
     server.instance_variable_set(:@model, model)
-    cache = Struct.new(:cached_tokens).new(0)
+    cache = Object.new
     generate = lambda do |ids, limit, timings:, **, &emit|
       timings.start_prompt(ids.size, 0)
       timings.finish_prompt

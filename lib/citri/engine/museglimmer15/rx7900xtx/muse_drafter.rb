@@ -178,11 +178,13 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @caches[layer] ||= begin
         blocks = meta('attention.head_count_kv') * meta('attention.key_length') / 32
         ring = meta('attention.sliding_window') + RING_EXTRA
-        @words = (@words + 3) & ~3
-        keys = state(ring*blocks*16)
-        @words = (@words + 3) & ~3
-        [keys, state(ring*blocks*16), blocks, ring]
+        [session_state(ring*blocks*16), session_state(ring*blocks*16), blocks, ring]
       end
+    end
+
+    def session_parts
+      values = meta('attention.head_count_kv') * meta('attention.key_length')
+      [(meta('attention.sliding_window') + RING_EXTRA) * values / 2] * (2*LAYERS)
     end
 
     def rotate(vec, name, heads, position)

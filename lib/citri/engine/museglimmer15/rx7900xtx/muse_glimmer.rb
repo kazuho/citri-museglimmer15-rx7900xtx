@@ -39,18 +39,19 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # Layer groups run prompt batches of `batch` tokens; the head runs one.
     # The head returns the greedy token, `candidates` top-k pairs of token
     # and capped logit, or (with neither) the raw logits.
-    def self.groups(model, capacity, greedy: true, batch: 1, candidates: 0, sampling: nil)
+    def self.groups(model, capacity, greedy: true, batch: 1, candidates: 0)
       count = model.metadata.fetch('muse-glimmer.block_count')
       graphs = (0...count).step(LAYERS_PER_GROUP).map do |first|
         new(model, first...[first+LAYERS_PER_GROUP,count].min, capacity, batch: batch)
       end
-      graphs << new(model, [], capacity, logits: true, greedy: greedy, candidates: candidates, sampling: sampling)
+      graphs << new(model, [], capacity, logits: true, greedy: greedy, candidates: candidates)
     end
 
-    def initialize(model, layers, *args, batch: 1, candidates: 0, sampling: nil, **kwargs)
+    def initialize(model, layers, *args, batch: 1, candidates: 0, **kwargs)
       raise ArgumentError, "prompt batches must be at most #{RING_SLACK} tokens" if batch > RING_SLACK
       @last_layer = layers.to_a.last
-      @candidates, @sampling = candidates, sampling
+      @session_layers = layers.to_a
+      @candidates = candidates
       @norm_units = []
       @branch_ops = {}
       super(model, layers, *args, batch: batch, **kwargs)
@@ -59,14 +60,21 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       mark_independent_projections
     end
 
-    # The recent tokens the penalties apply to.
-    def write_penalty_history(arena, history, ids)
+    # The penalties and, for each row, the recent tokens they apply to: none
+    # without a history. The head serves every request, so they are inputs.
+    def write_penalties(arena, sampling, history, ids)
+      penalties = [sampling&.presence_penalty || 0.0, sampling&.repetition_penalty || 1.0].pack('e2')
+      unless history
+        row = "\xff".b*(4*Sampling::HISTORY) + penalties
+        arena[@penalty_input*4, row.bytesize*ids.size] = row*ids.size
+        return
+      end
       rows = ids.map do |id|
         history = (history + [id]).last(Sampling::HISTORY)
         unique = history.uniq
-        unique.fill(0xffffffff, unique.size...Sampling::HISTORY)
+        unique.fill(0xffffffff, unique.size...Sampling::HISTORY).pack('L<*') + penalties
       end
-      data = rows.flatten.pack('L<*')
+      data = rows.join
       arena[@penalty_input*4,data.bytesize] = data
       history
     end
@@ -133,18 +141,15 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       end
     end
     def input_width = @emb
-    def extra_inputs = @penalty_input ? [[@penalty_input, Sampling::HISTORY]] : []
+    def extra_inputs = @penalty_input ? [[@penalty_input, Sampling::HISTORY+2]] : []
 
     # Sampling sees the scaled and capped logits, as llama.cpp's sampler does.
     def select_output(greedy)
-      penalties = @sampling&.penalties?
-      if @candidates.positive? || penalties
+      if @candidates.positive?
         scale, cap = meta('logit_scale'), meta('final_logit_softcapping')
         record(0, (@output_size+63)/64, 23, @output, @output_size, bits(scale), bits(cap))
-      end
-      if penalties
-        @penalty_input = alloc(Sampling::HISTORY)
-        record(0, 1, 42, @output, @penalty_input, bits(@sampling.presence_penalty), bits(@sampling.repetition_penalty))
+        @penalty_input = alloc(Sampling::HISTORY+2)
+        record(0, 1, 42, @output, @penalty_input)
       end
       return super if @candidates.zero?
       n = @output_size
@@ -756,7 +761,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # prompt-cache transfers.
     def write_attention_cache(vec, blocks, ring, value: false)
       if ring.zero?
-        cache = reserve(@capacity * blocks * 5)
+        cache = reserve_session(@capacity * blocks * 5)
         @kv_layout << [cache, blocks * 5, 1]
         record(0, (blocks + 1) / 2, 29, vec, cache, @position, blocks)
       else
@@ -765,14 +770,47 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       cache
     end
 
+    # What belongs to a session (the K/V and the rings) lies together, in whole
+    # pages, so that it can be bound to other memory (SessionSlots): the words
+    # first...last. Its parts are 16-byte aligned.
+    attr_reader :session_span
+    public :session_span
+    PAGE_WORDS = 1024
+
+    def reserve_session(words)
+      @session_span ||= begin
+        @words = (@words + PAGE_WORDS-1) / PAGE_WORDS * PAGE_WORDS
+        first = reserve(session_parts.sum { |part| (part + 3) & ~3 })
+        @words = (@words + PAGE_WORDS-1) / PAGE_WORDS * PAGE_WORDS
+        @session_next = first
+        [first, @words]
+      end
+      offset = @session_next
+      @session_next += (words + 3) & ~3
+      raise 'more session memory than session_parts gives' if @session_next > @session_span.last
+      offset
+    end
+
+    def session_state(words)
+      reserve_session(words).tap { |offset| @zero << [offset, words] }
+    end
+
+    # The words of each allocation that reserve_session will make.
+    def session_parts
+      blocks = meta('attention.head_count_kv') * meta('attention.key_length') / 32
+      @session_layers.flat_map do |layer|
+        size = sliding?(layer) ? ring_words(blocks*32, window_ring) : @capacity*blocks*5
+        [size, size]
+      end
+    end
+
+    def window_ring = [@capacity, meta('attention.sliding_window') + RING_SLACK].min
+    def ring_words(values, ring) = (ring + 31) / 32 * 32 * values / 2
+
     # Allocations round up to whole 32-slot chunks, which prompt attention
     # loads as tiles.
-    # 16-byte alignment lets prompt attention copy them in vector units.
     def ring_cache(vec, values, ring, position, value, cache = nil)
-      cache ||= begin
-        @words = (@words + 3) & ~3
-        state((ring + 31) / 32 * 32 * values / 2)
-      end
+      cache ||= session_state(ring_words(values, ring))
       record(0, (values + 63) / 64, 28, vec, cache, position, values, ring, value ? 1 : 0)
       cache
     end
@@ -796,7 +834,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       gate = matrix('attn_gate', x)
       sliding = sliding?(@layer)
       window = sliding ? meta('attention.sliding_window') : 0
-      ring = sliding ? [@capacity, window + RING_SLACK].min : 0
+      ring = sliding ? window_ring : 0
       rot = sliding ? meta('rope.dimension_count') : 0
       freq = sliding ? meta('rope.freq_base_swa') : meta('rope.freq_base')
       blocks = kvheads * dim / 32

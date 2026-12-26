@@ -21,12 +21,12 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # with one scale per super-block); other formats take the generic tiles.
     def wide? = !@tiled
 
-    def self.groups(model, capacity, taps:, batch:, candidates:, sampling:, split_temporaries: false)
+    def self.groups(model, capacity, taps:, batch:, candidates: Sampling::CANDIDATES, split_temporaries: false)
       body(model, capacity, taps: taps, batch: batch, split_temporaries: split_temporaries) +
-        [head(model, capacity, candidates: candidates, sampling: sampling)]
+        [head(model, capacity, candidates: candidates)]
     end
 
-    # The layer groups, which do not depend on the sampling settings.
+    # The layer groups.
     def self.body(model, capacity, taps:, batch:, split_temporaries: false)
       count = model.metadata.fetch('muse-glimmer.block_count')
       (0...count).step(LAYERS_PER_GROUP).map do |first|
@@ -35,10 +35,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       end
     end
 
-    # The output head for the sampling settings: candidates top-k pairs and
-    # the penalties.
-    def self.head(model, capacity, candidates:, sampling:)
-      new(model, [], capacity, batch: 16, logits: true, greedy: false, candidates: candidates, sampling: sampling)
+    # The output head: the likeliest candidates after the penalties, of which
+    # each request takes its top-k.
+    def self.head(model, capacity, candidates: Sampling::CANDIDATES)
+      new(model, [], capacity, batch: 16, logits: true, greedy: false, candidates: candidates)
     end
 
     def initialize(model, layers, capacity, taps: [], **kwargs)
@@ -217,7 +217,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   # full-attention K/V by absolute position, the sliding-window rings as
   # state snapshots.
   class MuseVerifier
-    attr_reader :position, :device, :batch, :tokens
+    attr_reader :device, :batch
 
     # The encoder whose image tokens (negative IDs, see Images) prompts may
     # contain, and the token that stands for them in the penalty history.
@@ -228,20 +228,21 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     # graphs: MuseVerifierGraph.groups, when the caller built them (for a
     # SharedRegion, region:). ring: positions of the feature ring that keeps
-    # the taps' rows for a later injection (see ring_store).
-    def self.open(model, capacity, taps:, batch:, candidates:, sampling:, gpu_index: nil, lifetime: nil, graphs: nil,
-                  region: nil, ring: nil)
-      graphs ||= MuseVerifierGraph.groups(model, capacity, taps: taps, batch: batch, candidates: candidates, sampling: sampling)
+    # the taps' rows for a later injection (see ring_store). slots: the
+    # SessionSlots, if there are several.
+    def self.open(model, capacity, taps:, batch:, candidates: Sampling::CANDIDATES, gpu_index: nil, lifetime: nil, graphs: nil,
+                  region: nil, ring: nil, slots: nil)
+      graphs ||= MuseVerifierGraph.groups(model, capacity, taps: taps, batch: batch, candidates: candidates)
       rows = Weights::MappedRows.new(model.path, model.tensors.fetch('token_embd.weight'))
       lifetime&.defer { rows.close }
       bind = lambda do |active, device|
         if active.size == graphs.size
-          yield new(active, rows, model, candidates, sampling, batch, device, capacity, track: !!lifetime, ring: ring)
+          yield new(active, rows, model, candidates, batch, device, capacity, track: !!lifetime, ring: ring, slots: slots)
         else
           graph = graphs.fetch(active.size)
           previous = [active.last[1], active.last[0].output] unless active.empty?
           graph.run(resident: true, previous: previous, gpu_index: gpu_index, readback: graph == graphs.last,
-                    lifetime: lifetime, region: region) do |ctx, arena, name|
+                    lifetime: lifetime, region: [region, slots]) do |ctx, arena, name|
             bind.call(active + [[graph, ctx, arena]], name)
           end
         end
@@ -251,7 +252,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       rows&.close unless lifetime
     end
 
-    def initialize(active, rows, model, candidates, sampling, batch, device, capacity, track: false, ring: nil)
+    def initialize(active, rows, model, candidates, batch, device, capacity, track: false, ring: nil, slots: nil)
       @active, @rows, @candidates, @batch, @device = active, rows, candidates, batch, device
       @width = model.metadata.fetch('muse-glimmer.embedding_length')
       @capacity = capacity
@@ -260,22 +261,41 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       raise 'expected five feature taps or none' unless @taps.empty? || @taps.size == 5
       @ring = ring
       @taps.each { |ctx, _| Compute.check(Compute.side_create(ctx, ring*@width*4)) } if ring
-      @history = [] if sampling&.penalties?
       @tokens = [] if track
       @position = 0
+      @away = {}
+      (@slots = slots)&.join(self)
     end
+
+    # What a session has here, beside its slot on the device.
+    SESSION = %i[@tokens @position @history @sampling @pending].freeze
+
+    def leave_slot(slot) = @away[slot] = SESSION.map { |name| instance_variable_get(name) }
+
+    def enter_slot(slot)
+      SESSION.zip(@away.delete(slot) || [[], 0]) { |name, value| instance_variable_set(name, value) }
+    end
+
+    # slot: of a SessionSlots; without it, the one in use.
+    def tokens(slot: nil) = in_use?(slot) ? @tokens : (@away[slot] ||= [[], 0])[0]
+    def position(slot: nil) = in_use?(slot) ? @position : @away[slot]&.at(1) || 0
+    def in_use?(slot) = slot.nil? || !@slots || slot == @slots.current
+    def use(slot) = in_use?(slot) || @slots.use(slot)
+    private :in_use?, :use
 
     def state_bytes = @active[0...-1].sum { |g, _, _| g.state_ranges.sum { |_, words| words*4 } }
     def kv_bytes(tokens) = @active.sum { |g, _, _| g.kv_bytes(tokens) }
 
-    def transfer_kv(tokens, kv, stored_tokens = nil)
+    def transfer_kv(tokens, kv, stored_tokens = nil, from: 0, slot: nil)
+      use(slot)
       pos = 0
-      @active.each { |g, ctx, _| pos = g.transfer_kv(ctx, tokens, kv, stored_tokens, pos) }
+      @active.each { |g, ctx, _| pos = g.transfer_kv(ctx, tokens, kv, stored_tokens, pos, from) }
     end
 
     # The sliding-window rings (and the groups' other state) at the current
     # position, as [states, nil] for the prompt cache.
-    def snapshot
+    def snapshot(slot: nil)
+      use(slot)
       Compute.check(Compute.run_chain(@chain, @active.size-1, Compute::SAVE_STATE))
       [@active[0...-1].flat_map { |g, _, arena| Compute.read_state(arena, g.state_ranges) }, nil]
     end
@@ -283,7 +303,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # Back to `position`, whose snapshot holds the rings there (nil resets
     # them at position 0). Full-attention K/V past the position stay hidden
     # by the causal bound until new tokens overwrite them.
-    def rewind(position, snapshot)
+    def rewind(position, snapshot, slot: nil)
+      use(slot)
       raise ArgumentError, "missing checkpoint at #{position}" if position.positive? && !snapshot
       states, = snapshot
       reader = states&.each
@@ -298,8 +319,11 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @pending = nil
     end
 
-    def penalty_history=(ids)
-      @history = ids.last(Sampling::HISTORY) if @history
+    # The request's sampling settings, whose penalties apply to the tokens
+    # so far and those that follow.
+    def sampling=(sampling)
+      @sampling = sampling
+      @history = sampling.penalties? ? plain((@tokens || []).last(Sampling::HISTORY)) : nil
     end
 
     # Prompt batches of the full width, the last one padded by repeating
@@ -465,9 +489,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         a[rope*4, text_positions.bytesize] = text_positions
         a[seen*4, seen_words.bytesize] = seen_words
       end
-      if head && @history
+      if head && @candidates.positive?
         g, _, a = @active.last
-        history = g.write_penalty_history(a, @history, ids)
+        history = g.write_penalties(a, @sampling, @history, ids)
         @history = history unless @pending
       end
       # Prompt batches (mode 1) take long enough to wait for asleep.

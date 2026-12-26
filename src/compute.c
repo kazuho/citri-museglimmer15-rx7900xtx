@@ -10,16 +10,23 @@
 
 typedef struct { uint64_t device; uint32_t bytes, host; } TransferSpan;
 
-/* Device memory that several arenas use in turn (the residency design's
- * shared region): one arena wholly, or a page-aligned range of others.
- * Their contents alias, so a user restores what it needs before running. */
+/* Device memory that holds page-aligned ranges of arenas: ranges that several
+ * arenas use in turn (the residency design's shared region), whose contents
+ * alias, so that a user restores what it needs before running, or several
+ * contents for the same ranges (session slots), of which select binds one. */
 struct CitriRegion {
     VkDevice device;
     VkDeviceMemory memory;  // VK_NULL_HANDLE while released
-    VkDeviceSize bytes;
+    VkDeviceSize bytes, base; // base: added to every placement's offset
     uint32_t type, user_count;
     Compute **users;        // the arenas placed in it, for rebinding
 };
+
+/* A range of an arena that lives in a region. */
+typedef struct {
+    CitriRegion *region;
+    VkDeviceSize start, length, offset; // in the arena, and in the region
+} Placement;
 
 /* One host-visible storage arena. The caller owns offsets (in 32-bit words)
  * and records its dispatch sequence once, then updates inputs and replays it. */
@@ -36,15 +43,12 @@ struct Compute {
     int owns_workspace, borrows_local;
     uint32_t private_mask, shared_mask;
     VkDeviceMemory local_memory;
-    /* With a region, region_count ranges of the arena (byte start and
-     * length pairs in region_ranges, ascending) live consecutively in the
-     * region from region_offset; one range of the whole size places all of
-     * the arena. image keeps host copies of ranges to restore after another
-     * user of the region overwrote them. side is a device buffer of the
-     * arena's own (the verifier's feature ring). */
-    CitriRegion *region;
-    VkDeviceSize region_offset, *region_ranges;
-    uint32_t region_count;
+    /* Ranges of the arena that live in regions, ascending. image keeps host
+     * copies of ranges to restore after another user of a region overwrote
+     * them. side is a device buffer of the arena's own (the verifier's
+     * feature ring). */
+    Placement *placements;
+    uint32_t placement_count;
     uint32_t image_count;
     VkBuffer side;
     VkDeviceMemory side_memory;
@@ -102,7 +106,7 @@ void citri_free(Compute *c) {
     if (c->owns_device && c->instance) vkDestroyInstance(c->instance, NULL);
     free(c->spans);
     free(c->image_copies);
-    free(c->region_ranges);
+    free(c->placements);
     free(c);
 }
 
@@ -532,71 +536,74 @@ static void memory_barrier(VkCommandBuffer cmd, VkPipelineStageFlags src, VkAcce
 
 // Upload the initialized arena once. Only the per-token input and output ranges
 // cross the host bus on replay. The other callers can still use a mapped arena.
+// Changes what the buffers are bound to, and waits until it is done.
+static VkResult bind_sparse(VkDevice device, VkQueue queue, uint32_t count, const VkSparseBufferMemoryBindInfo *buffers) {
+    VkBindSparseInfo bind = {.sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO, .bufferBindCount = count, .pBufferBinds = buffers};
+    VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence fence;
+    VkResult rc = vkCreateFence(device, &fi, NULL, &fence);
+    if (rc != VK_SUCCESS) return rc;
+    rc = vkQueueBindSparse(queue, 1, &bind, fence);
+    if (rc == VK_SUCCESS) rc = vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
+    vkDestroyFence(device, fence, NULL);
+    return rc;
+}
+
 static int allocate_local(Compute *c) {
     VkResult rc;
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = c->bytes,
         .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
     // Arenas in a region are always bound sparsely, so that the region's
     // memory can be freed and replaced without touching the buffer.
-    int sparse = c->region != NULL;
+    int sparse = c->placement_count > 0;
     if (sparse)
         bi.flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT |
                    VK_BUFFER_CREATE_SPARSE_ALIASED_BIT;
     CHECK(vkCreateBuffer(c->device, &bi, NULL, &c->local_buffer));
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(c->device, c->local_buffer, &req);
-    if (c->region) {
-        CitriRegion *r = c->region;
-        if (!(req.memoryTypeBits & (1u << r->type)) || c->region_offset % req.alignment)
-            return VK_ERROR_INITIALIZATION_FAILED;
-        VkDeviceSize shared = 0, end = 0;
+    if (sparse) {
+        uint32_t type = c->placements[0].region->type;
+        VkDeviceSize placed = 0, end = 0;
         // A range to the arena's end covers the buffer's rounded size.
-        if (c->region_ranges[2*c->region_count-2] + c->region_ranges[2*c->region_count-1] == c->bytes)
-            c->region_ranges[2*c->region_count-1] = req.size - c->region_ranges[2*c->region_count-2];
-        for (uint32_t k = 0; k < c->region_count; ++k) {
-            VkDeviceSize start = c->region_ranges[2*k], length = c->region_ranges[2*k+1];
-            if (start < end || start % req.alignment || length % req.alignment || start + length > req.size)
+        Placement *last = &c->placements[c->placement_count-1];
+        if (last->start + last->length == c->bytes) last->length = req.size - last->start;
+        for (uint32_t k = 0; k < c->placement_count; ++k) {
+            Placement *p = &c->placements[k];
+            if (p->region->type != type || !(req.memoryTypeBits & (1u << type)) || p->offset % req.alignment ||
+                p->start < end || p->start % req.alignment || p->length % req.alignment ||
+                p->start + p->length > req.size || p->region->base + p->offset + p->length > p->region->bytes)
                 return VK_ERROR_INITIALIZATION_FAILED;
-            shared += length;
-            end = start + length;
+            placed += p->length;
+            end = p->start + p->length;
         }
-        if (c->region_offset + shared > r->bytes) return VK_ERROR_INITIALIZATION_FAILED;
         // The arena's own memory holds the bytes around the ranges, in order.
-        VkDeviceSize own = req.size - shared;
+        VkDeviceSize own = req.size - placed;
         if (own) {
-            CHECK(check_budget(c, r->type, own));
+            CHECK(check_budget(c, type, own));
             VkMemoryAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-                .allocationSize = own, .memoryTypeIndex = r->type};
+                .allocationSize = own, .memoryTypeIndex = type};
             CHECK(vkAllocateMemory(c->device, &alloc, NULL, &c->local_memory));
         }
-        VkSparseMemoryBind *binds = calloc(2*c->region_count + 1, sizeof(*binds));
+        VkSparseMemoryBind *binds = calloc(2*c->placement_count + 1, sizeof(*binds));
         if (!binds) return VK_ERROR_OUT_OF_HOST_MEMORY;
         uint32_t n = 0;
-        VkDeviceSize at = 0, own_at = 0, region_at = c->region_offset;
-        for (uint32_t k = 0; k <= c->region_count; ++k) {
-            VkDeviceSize start = k < c->region_count ? c->region_ranges[2*k] : req.size;
+        VkDeviceSize at = 0, own_at = 0;
+        for (uint32_t k = 0; k <= c->placement_count; ++k) {
+            VkDeviceSize start = k < c->placement_count ? c->placements[k].start : req.size;
             if (start > at) {
                 binds[n++] = (VkSparseMemoryBind){.resourceOffset = at, .size = start - at, .memory = c->local_memory,
                                                   .memoryOffset = own_at};
                 own_at += start - at;
             }
-            if (k == c->region_count) break;
-            VkDeviceSize length = c->region_ranges[2*k+1];
-            binds[n++] = (VkSparseMemoryBind){.resourceOffset = start, .size = length, .memory = r->memory,
-                                              .memoryOffset = region_at};
-            region_at += length;
-            at = start + length;
+            if (k == c->placement_count) break;
+            Placement *p = &c->placements[k];
+            binds[n++] = (VkSparseMemoryBind){.resourceOffset = start, .size = p->length, .memory = p->region->memory,
+                                              .memoryOffset = p->region->base + p->offset};
+            at = start + p->length;
         }
         VkSparseBufferMemoryBindInfo buffer = {.buffer = c->local_buffer, .bindCount = n, .pBinds = binds};
-        VkBindSparseInfo bind = {.sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO, .bufferBindCount = 1, .pBufferBinds = &buffer};
-        VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-        VkFence fence;
-        rc = vkCreateFence(c->device, &fi, NULL, &fence);
-        if (rc == VK_SUCCESS) {
-            rc = vkQueueBindSparse(c->queue, 1, &bind, fence);
-            if (rc == VK_SUCCESS) rc = vkWaitForFences(c->device, 1, &fence, VK_TRUE, UINT64_MAX);
-            vkDestroyFence(c->device, fence, NULL);
-        }
+        rc = bind_sparse(c->device, c->queue, 1, &buffer);
         free(binds);
         return rc;
     }
@@ -661,30 +668,25 @@ void citri_region_free(CitriRegion *r) {
 
 // Binds every user's ranges to memory (VK_NULL_HANDLE unbinds them).
 static VkResult bind_region_users(CitriRegion *r, VkDeviceMemory memory) {
-    VkResult rc = VK_SUCCESS;
-    uint32_t total = 0;
-    for (uint32_t u = 0; u < r->user_count; ++u) total += r->users[u]->region_count;
-    VkSparseMemoryBind *binds = calloc(total ? total : 1, sizeof(*binds));
-    VkSparseBufferMemoryBindInfo *infos = calloc(r->user_count ? r->user_count : 1, sizeof(*infos));
-    if (!binds || !infos) { free(binds); free(infos); return VK_ERROR_OUT_OF_HOST_MEMORY; }
-    uint32_t n = 0;
-    for (uint32_t u = 0; u < r->user_count; ++u) {
-        Compute *c = r->users[u];
-        VkDeviceSize at = c->region_offset;
-        infos[u] = (VkSparseBufferMemoryBindInfo){.buffer = c->local_buffer, .bindCount = c->region_count, .pBinds = binds + n};
-        for (uint32_t k = 0; k < c->region_count; ++k) {
-            binds[n++] = (VkSparseMemoryBind){.resourceOffset = c->region_ranges[2*k], .size = c->region_ranges[2*k+1],
-                                              .memory = memory, .memoryOffset = memory ? at : 0};
-            at += c->region_ranges[2*k+1];
+    if (!r->user_count) return VK_SUCCESS;
+    uint32_t total = 0, n = 0;
+    for (uint32_t u = 0; u < r->user_count; ++u) total += r->users[u]->placement_count;
+    VkSparseMemoryBind *binds = calloc(total, sizeof(*binds));
+    VkSparseBufferMemoryBindInfo *infos = calloc(r->user_count, sizeof(*infos));
+    VkResult rc = VK_ERROR_OUT_OF_HOST_MEMORY;
+    if (binds && infos) {
+        for (uint32_t u = 0; u < r->user_count; ++u) {
+            Compute *c = r->users[u];
+            infos[u] = (VkSparseBufferMemoryBindInfo){.buffer = c->local_buffer, .pBinds = binds + n};
+            for (uint32_t k = 0; k < c->placement_count; ++k) {
+                Placement *p = &c->placements[k];
+                if (p->region != r) continue;
+                binds[n++] = (VkSparseMemoryBind){.resourceOffset = p->start, .size = p->length, .memory = memory,
+                                                  .memoryOffset = memory ? r->base + p->offset : 0};
+                ++infos[u].bindCount;
+            }
         }
-    }
-    VkBindSparseInfo bind = {.sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO, .bufferBindCount = r->user_count, .pBufferBinds = infos};
-    VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-    VkFence fence;
-    if (r->user_count && (rc = vkCreateFence(r->device, &fi, NULL, &fence)) == VK_SUCCESS) {
-        rc = vkQueueBindSparse(r->users[0]->queue, 1, &bind, fence);
-        if (rc == VK_SUCCESS) rc = vkWaitForFences(r->device, 1, &fence, VK_TRUE, UINT64_MAX);
-        vkDestroyFence(r->device, fence, NULL);
+        rc = bind_sparse(r->device, r->users[0]->queue, r->user_count, infos);
     }
     free(binds);
     free(infos);
@@ -717,6 +719,23 @@ int citri_region_acquire(CitriRegion *r) {
     return VK_SUCCESS;
 }
 
+/* Binds every user's ranges to the memory base bytes into the region, once the
+ * queue is idle: the same arenas with other contents there. */
+int citri_region_select(CitriRegion *r, uint64_t base) {
+    if (!r->memory || !r->user_count) return VK_ERROR_INITIALIZATION_FAILED;
+    for (uint32_t u = 0; u < r->user_count; ++u)
+        for (uint32_t k = 0; k < r->users[u]->placement_count; ++k) {
+            Placement *p = &r->users[u]->placements[k];
+            if (p->region == r && base + p->offset + p->length > r->bytes) return VK_ERROR_INITIALIZATION_FAILED;
+        }
+    VkDeviceSize before = r->base;
+    VkResult rc = vkQueueWaitIdle(r->users[0]->queue);
+    if (rc != VK_SUCCESS) return rc;
+    r->base = base;
+    if ((rc = bind_region_users(r, r->memory)) != VK_SUCCESS) r->base = before;
+    return rc;
+}
+
 // The GPU's PCI address as "domain:bus:device.function", in lower case.
 int citri_pci_address(Compute *c, char out[16]) {
     VkPhysicalDevicePCIBusInfoPropertiesEXT pci = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT};
@@ -742,21 +761,27 @@ uint64_t citri_region_alignment(Compute *c) {
 
 /* Place count ranges of the arena (byte start and length pairs, ascending
  * and page-aligned) consecutively in the region from offset, before the
- * upload; one range of the arena's whole size places all of it. */
+ * upload; one range of the arena's whole size places all of it. Other ranges
+ * may be in other regions. */
 int citri_place_in_region(Compute *c, CitriRegion *r, uint64_t offset, const uint64_t *ranges, uint32_t count) {
-    if (c->local_buffer || c->region || !r || r->device != c->device || !count) return VK_ERROR_INITIALIZATION_FAILED;
+    if (c->local_buffer || !r || r->device != c->device || !count) return VK_ERROR_INITIALIZATION_FAILED;
     for (uint32_t k = 0; k < count; ++k)
         if (!ranges[2*k+1] || ranges[2*k] + ranges[2*k+1] > c->bytes) return VK_ERROR_INITIALIZATION_FAILED;
-    c->region_ranges = malloc(2 * count * sizeof(*c->region_ranges));
-    if (!c->region_ranges) return VK_ERROR_OUT_OF_HOST_MEMORY;
-    memcpy(c->region_ranges, ranges, 2 * count * sizeof(*c->region_ranges));
+    for (uint32_t k = 0; k < c->placement_count; ++k)
+        if (c->placements[k].region == r) return VK_ERROR_INITIALIZATION_FAILED;
+    Placement *placements = realloc(c->placements, (c->placement_count + count) * sizeof(*placements));
+    if (!placements) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    c->placements = placements;
     Compute **users = realloc(r->users, (r->user_count + 1) * sizeof(*users));
     if (!users) return VK_ERROR_OUT_OF_HOST_MEMORY;
-    users[r->user_count++] = c;
     r->users = users;
-    c->region_count = count;
-    c->region = r;
-    c->region_offset = offset;
+    users[r->user_count++] = c;
+    for (uint32_t k = 0; k < count; ++k) {
+        uint32_t i = c->placement_count++;
+        for (; i > 0 && placements[i-1].start > ranges[2*k]; --i) placements[i] = placements[i-1];
+        placements[i] = (Placement){.region = r, .start = ranges[2*k], .length = ranges[2*k+1], .offset = offset};
+        offset += ranges[2*k+1];
+    }
     return VK_SUCCESS;
 }
 
