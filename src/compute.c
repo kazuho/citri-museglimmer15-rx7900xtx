@@ -73,6 +73,8 @@ struct Compute {
     float timestamp_ns;
     uint32_t timed_dispatches;
     VkFence done; /* the completion of runs that this arena starts */
+    VkFence async_done; /* completion of an async chain, waited on later */
+    int async_pending;
     char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
 };
 
@@ -81,6 +83,7 @@ void citri_free(Compute *c) {
     if (c->device) {
         vkDeviceWaitIdle(c->device);
         vkDestroyFence(c->device, c->done, NULL);
+        if (c->async_done) vkDestroyFence(c->device, c->async_done, NULL);
         vkDestroyQueryPool(c->device, c->timers, NULL);
         vkDestroyCommandPool(c->device, c->commands, NULL);
         vkDestroyDescriptorPool(c->device, c->descriptors, NULL);
@@ -457,6 +460,7 @@ int citri_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t len
     CHECK(vkCreateCommandPool(c->device, &cp, NULL, &c->commands));
     VkFenceCreateInfo fence = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     CHECK(vkCreateFence(c->device, &fence, NULL, &c->done));
+    CHECK(vkCreateFence(c->device, &fence, NULL, &c->async_done));
     VkCommandBufferAllocateInfo ca = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
         .commandPool = c->commands, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
     CHECK(vkAllocateCommandBuffers(c->device, &ca, &c->cmd));
@@ -1246,6 +1250,34 @@ static int run_sequence(Compute **groups, uint32_t count, const uint32_t *steps,
 int citri_run_chain(Compute **groups, uint32_t count, int mode, int poll) {
     uint32_t step[] = {count,(uint32_t)mode};
     return run_sequence(groups,count,step,1,poll);
+}
+
+// Submit a chain without waiting; citri_wait_async(groups[0]) waits for it.
+// The queue is shared and in-order, so later submissions still run after it.
+int citri_run_chain_async(Compute **groups, uint32_t count, int mode) {
+    if (!count || mode < 0 || mode >= 2 + EXTRA_COMMANDS) return VK_ERROR_INITIALIZATION_FAILED;
+    VkCommandBuffer cmds[count];
+    for (uint32_t i = 0; i < count; ++i) {
+        Compute *c = groups[i];
+        VkCommandBuffer cmd = mode >= 2 ? c->extra[mode-2] :
+                              mode == 1 ? c->prompt_cmd : (c->decode_cmd ? c->decode_cmd : c->cmd);
+        if (!cmd) return VK_ERROR_INITIALIZATION_FAILED;
+        cmds[i] = cmd;
+    }
+    Compute *c = groups[0];
+    if (c->async_pending) { int rc = citri_wait_async(c); if (rc) return rc; }
+    VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = count, .pCommandBuffers = cmds};
+    VkResult rc = vkResetFences(c->device, 1, &c->async_done);
+    if (rc == VK_SUCCESS) rc = vkQueueSubmit(c->queue, 1, &submit, c->async_done);
+    if (rc == VK_SUCCESS) c->async_pending = 1;
+    return rc;
+}
+
+int citri_wait_async(Compute *c) {
+    if (!c->async_pending) return VK_SUCCESS;
+    VkResult rc = vkWaitForFences(c->device, 1, &c->async_done, VK_TRUE, UINT64_MAX);
+    if (rc == VK_SUCCESS) c->async_pending = 0;
+    return rc;
 }
 
 // Feature injection writes committed K/V. Queue it immediately before the

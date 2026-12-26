@@ -165,7 +165,11 @@ void main() {
     uint linear=gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x;
     uint row0=(linear/token_tiles)*ROWS, token0=(linear%token_tiles)*TOKENS;
     uint wave_row=(wave/TG)*32, wave_token=(wave%TG)*(TOKENS/TG);
+    #ifdef STAGES_CONST
+    uint blocks=p.cols/32, stages=STAGES_CONST;
+#else
     uint blocks=p.cols/32, stages=p.cols/STAGE;
+#endif
 
     for(uint i=tid;i<256;i+=THREADS) layout_probe[i]=int32_t(i);
     barrier();
@@ -197,6 +201,9 @@ void main() {
     // Stages alternate between two register buffers.
     Staged even, odd;
     fetch(0,even);
+    #ifdef UNROLL_GROUPS
+    [[unroll]]
+#endif
     for(uint g=0;g<stages/2;g++) {
         uint own_f[2]=even.own_factor;
         MAT(int32_t,gl_MatrixUseAccumulator) sums[2][ACC_C];

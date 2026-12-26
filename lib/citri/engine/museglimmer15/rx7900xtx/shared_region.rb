@@ -191,6 +191,12 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @saved
     end
 
+    def begin_snapshot(**slot)
+      return __getobj__.begin_snapshot(**slot) if @resident || @rings_stay
+      saved = snapshot(**slot)
+      -> { saved }
+    end
+
     def rewind(snapshot, **slot)
       snapshot = nil if snapshot&.last == :reset
       @deferred = nil
