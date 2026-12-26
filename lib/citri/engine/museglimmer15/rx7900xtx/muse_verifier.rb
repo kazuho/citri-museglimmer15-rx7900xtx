@@ -217,7 +217,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   # full-attention K/V by absolute position, the sliding-window rings as
   # state snapshots.
   class MuseVerifier
-    attr_reader :position, :device, :batch, :tokens
+    attr_reader :device, :batch
 
     # The encoder whose image tokens (negative IDs, see Images) prompts may
     # contain, and the token that stands for them in the penalty history.
@@ -228,20 +228,21 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     # graphs: MuseVerifierGraph.groups, when the caller built them (for a
     # SharedRegion, region:). ring: positions of the feature ring that keeps
-    # the taps' rows for a later injection (see ring_store).
+    # the taps' rows for a later injection (see ring_store). slots: the
+    # SessionSlots, if there are several.
     def self.open(model, capacity, taps:, batch:, candidates: Sampling::CANDIDATES, gpu_index: nil, lifetime: nil, graphs: nil,
-                  region: nil, ring: nil)
+                  region: nil, ring: nil, slots: nil)
       graphs ||= MuseVerifierGraph.groups(model, capacity, taps: taps, batch: batch, candidates: candidates)
       rows = Weights::MappedRows.new(model.path, model.tensors.fetch('token_embd.weight'))
       lifetime&.defer { rows.close }
       bind = lambda do |active, device|
         if active.size == graphs.size
-          yield new(active, rows, model, candidates, batch, device, capacity, track: !!lifetime, ring: ring)
+          yield new(active, rows, model, candidates, batch, device, capacity, track: !!lifetime, ring: ring, slots: slots)
         else
           graph = graphs.fetch(active.size)
           previous = [active.last[1], active.last[0].output] unless active.empty?
           graph.run(resident: true, previous: previous, gpu_index: gpu_index, readback: graph == graphs.last,
-                    lifetime: lifetime, region: region) do |ctx, arena, name|
+                    lifetime: lifetime, region: [region, slots]) do |ctx, arena, name|
             bind.call(active + [[graph, ctx, arena]], name)
           end
         end
@@ -251,7 +252,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       rows&.close unless lifetime
     end
 
-    def initialize(active, rows, model, candidates, batch, device, capacity, track: false, ring: nil)
+    def initialize(active, rows, model, candidates, batch, device, capacity, track: false, ring: nil, slots: nil)
       @active, @rows, @candidates, @batch, @device = active, rows, candidates, batch, device
       @width = model.metadata.fetch('muse-glimmer.embedding_length')
       @capacity = capacity
@@ -262,19 +263,39 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @taps.each { |ctx, _| Compute.check(Compute.side_create(ctx, ring*@width*4)) } if ring
       @tokens = [] if track
       @position = 0
+      @away = {}
+      (@slots = slots)&.join(self)
     end
+
+    # What a session has here, beside its slot on the device.
+    SESSION = %i[@tokens @position @history @sampling @pending].freeze
+
+    def leave_slot(slot) = @away[slot] = SESSION.map { |name| instance_variable_get(name) }
+
+    def enter_slot(slot)
+      SESSION.zip(@away.delete(slot) || [[], 0]) { |name, value| instance_variable_set(name, value) }
+    end
+
+    # slot: of a SessionSlots; without it, the one in use.
+    def tokens(slot: nil) = in_use?(slot) ? @tokens : (@away[slot] ||= [[], 0])[0]
+    def position(slot: nil) = in_use?(slot) ? @position : @away[slot]&.at(1) || 0
+    def in_use?(slot) = slot.nil? || !@slots || slot == @slots.current
+    def use(slot) = in_use?(slot) || @slots.use(slot)
+    private :in_use?, :use
 
     def state_bytes = @active[0...-1].sum { |g, _, _| g.state_ranges.sum { |_, words| words*4 } }
     def kv_bytes(tokens) = @active.sum { |g, _, _| g.kv_bytes(tokens) }
 
-    def transfer_kv(tokens, kv, stored_tokens = nil, from: 0)
+    def transfer_kv(tokens, kv, stored_tokens = nil, from: 0, slot: nil)
+      use(slot)
       pos = 0
       @active.each { |g, ctx, _| pos = g.transfer_kv(ctx, tokens, kv, stored_tokens, pos, from) }
     end
 
     # The sliding-window rings (and the groups' other state) at the current
     # position, as [states, nil] for the prompt cache.
-    def snapshot
+    def snapshot(slot: nil)
+      use(slot)
       Compute.check(Compute.run_chain(@chain, @active.size-1, Compute::SAVE_STATE))
       [@active[0...-1].flat_map { |g, _, arena| Compute.read_state(arena, g.state_ranges) }, nil]
     end
@@ -282,7 +303,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # Back to `position`, whose snapshot holds the rings there (nil resets
     # them at position 0). Full-attention K/V past the position stay hidden
     # by the causal bound until new tokens overwrite them.
-    def rewind(position, snapshot)
+    def rewind(position, snapshot, slot: nil)
+      use(slot)
       raise ArgumentError, "missing checkpoint at #{position}" if position.positive? && !snapshot
       states, = snapshot
       reader = states&.each

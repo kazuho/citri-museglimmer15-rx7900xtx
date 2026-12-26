@@ -32,8 +32,14 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       end
     end
 
-    def initialize(verifiers, drafter)
+    # slots: whether the sessions' memory is in SessionSlots, not here.
+    def initialize(verifiers, drafter, slots: false)
       @verifiers, @drafter = verifiers, drafter
+      @drafter_ranges = [[0, drafter.arena_bytes]]
+      if slots
+        first, last = drafter.session_span.map { |word| word*4 }
+        @drafter_ranges = [[0, first], [last, drafter.arena_bytes-last]].reject { |_, length| length.zero? }
+      end
       verifiers.each(&:check_prefill_ranges)
     end
 
@@ -49,7 +55,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # After graph's upload: the host image of what the other users overwrite.
     def keep(graph, ctx)
       ranges = if graph.equal?(@drafter)
-                 [[0, (graph.temporaries_base || graph.arena_bytes/4)*4]]
+                 stop = (graph.temporaries_base || graph.arena_bytes/4)*4
+                 @drafter_ranges.filter_map { |start, length| [start, [length, stop-start].min] if start < stop }
                else
                  graph.prefill_image_ranges
                end
@@ -70,11 +77,59 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         @placements[g] = [at, ranges]
         at += ranges.sum(&:last)
       end
-      @placements[@drafter] = [0, [[0, @drafter.arena_bytes]]]
+      @placements[@drafter] = [0, @drafter_ranges]
       @saved_bytes = at
-      @bytes = [at, (@drafter.arena_bytes+page-1)/page*page].max
+      @bytes = [at, (@drafter_ranges.sum(&:last)+page-1)/page*page].max
       region = @region = Compute.create_region(ctx, @bytes)
       lifetime.defer { Compute.free_region(region) }
+    end
+  end
+
+  # The memory of the sessions that the GPU holds: for each slot, the sessions'
+  # part (MuseGlimmer#session_span) of every graph's arena. One slot is in use,
+  # which means that the arenas are bound to its memory: what the command
+  # buffers address stays the same. The target and the drafter keep the rest of
+  # a session, in Ruby; they are the members.
+  class SessionSlots
+    # The bytes of a slot.
+    def self.bytes(graphs) = graphs.sum { |g| spans(g).last }
+
+    def self.spans(graph)
+      first, last = graph.session_span || [0, 0]
+      [first*4, (last-first)*4]
+    end
+
+    attr_reader :count, :current
+
+    def initialize(graphs, count)
+      @graphs, @count, @current = graphs, count, 0
+      @bytes = self.class.bytes(graphs)
+      @members = []
+    end
+
+    def place(graph, ctx, lifetime)
+      raise ArgumentError, 'session slots need a lifetime' unless lifetime
+      start, length = self.class.spans(graph)
+      return if length.zero?
+      unless @region
+        region = @region = Compute.create_region(ctx, @bytes*@count)
+        lifetime.defer { Compute.free_region(region) }
+      end
+      before = @graphs.take_while { |g| !g.equal?(graph) }
+      Compute.check(Compute.place_in_region(ctx, @region, self.class.bytes(before), [start, length].pack('Q*')))
+    end
+
+    def keep(graph, ctx); end
+
+    def join(member) = @members << member
+
+    def use(slot)
+      return if slot == @current
+      raise RangeError, "there is no session slot #{slot}" unless slot.between?(0, @count-1)
+      @members.each { |member| member.leave_slot(@current) }
+      Compute.check(Compute.select_region(@region, slot*@bytes))
+      @members.each { |member| member.enter_slot(slot) }
+      @current = slot
     end
   end
 
@@ -111,7 +166,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
   end
 
   # The drafter of a shared region, for the prompt cache: out of the region
-  # while the target prefills (its K/V rings saved), back before decoding.
+  # while the target prefills or an image is encoded, back before decoding. Its
+  # K/V rings are saved, unless they stay on the device (in SessionSlots).
   # deferred holds the positions first...last whose features wait in the
   # target's feature ring. A snapshot taken while they wait resets the
   # drafter on restore (the core documents this for intermediate segments).
@@ -119,8 +175,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     RESET = [[].freeze, :reset].freeze
     attr_accessor :deferred
 
-    def initialize(draft)
-      super
+    def initialize(draft, rings_stay: false)
+      super(draft)
+      @rings_stay = rings_stay
       @resident = true
       @saved = nil
       @deferred = nil
@@ -128,16 +185,16 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     def resident? = @resident
 
-    def snapshot
-      return __getobj__.snapshot if @resident
+    def snapshot(**slot)
+      return __getobj__.snapshot(**slot) if @resident || @rings_stay
       return RESET if !@saved || (@deferred && @deferred.first < @deferred.last)
       @saved
     end
 
-    def rewind(snapshot)
+    def rewind(snapshot, **slot)
       snapshot = nil if snapshot&.last == :reset
       @deferred = nil
-      @resident ? __getobj__.rewind(snapshot) : @saved = snapshot
+      @resident || @rings_stay ? __getobj__.rewind(snapshot, **slot) : @saved = snapshot
     end
 
     def flush_injection
@@ -152,14 +209,14 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def evict
       return unless @resident
       __getobj__.flush_injection
-      @saved = __getobj__.snapshot
+      @saved = __getobj__.snapshot unless @rings_stay
       @resident = false
     end
 
     def restore
       return if @resident
       __getobj__.restore_image
-      __getobj__.rewind(@saved)
+      __getobj__.rewind(@saved) unless @rings_stay
       @saved = nil
       @resident = true
     end

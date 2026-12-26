@@ -50,6 +50,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def initialize(model, layers, *args, batch: 1, candidates: 0, **kwargs)
       raise ArgumentError, "prompt batches must be at most #{RING_SLACK} tokens" if batch > RING_SLACK
       @last_layer = layers.to_a.last
+      @session_layers = layers.to_a
       @candidates = candidates
       @norm_units = []
       @branch_ops = {}
@@ -760,7 +761,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # prompt-cache transfers.
     def write_attention_cache(vec, blocks, ring, value: false)
       if ring.zero?
-        cache = reserve(@capacity * blocks * 5)
+        cache = reserve_session(@capacity * blocks * 5)
         @kv_layout << [cache, blocks * 5, 1]
         record(0, (blocks + 1) / 2, 29, vec, cache, @position, blocks)
       else
@@ -769,14 +770,47 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       cache
     end
 
+    # What belongs to a session (the K/V and the rings) lies together, in whole
+    # pages, so that it can be bound to other memory (SessionSlots): the words
+    # first...last. Its parts are 16-byte aligned.
+    attr_reader :session_span
+    public :session_span
+    PAGE_WORDS = 1024
+
+    def reserve_session(words)
+      @session_span ||= begin
+        @words = (@words + PAGE_WORDS-1) / PAGE_WORDS * PAGE_WORDS
+        first = reserve(session_parts.sum { |part| (part + 3) & ~3 })
+        @words = (@words + PAGE_WORDS-1) / PAGE_WORDS * PAGE_WORDS
+        @session_next = first
+        [first, @words]
+      end
+      offset = @session_next
+      @session_next += (words + 3) & ~3
+      raise 'more session memory than session_parts gives' if @session_next > @session_span.last
+      offset
+    end
+
+    def session_state(words)
+      reserve_session(words).tap { |offset| @zero << [offset, words] }
+    end
+
+    # The words of each allocation that reserve_session will make.
+    def session_parts
+      blocks = meta('attention.head_count_kv') * meta('attention.key_length') / 32
+      @session_layers.flat_map do |layer|
+        size = sliding?(layer) ? ring_words(blocks*32, window_ring) : @capacity*blocks*5
+        [size, size]
+      end
+    end
+
+    def window_ring = [@capacity, meta('attention.sliding_window') + RING_SLACK].min
+    def ring_words(values, ring) = (ring + 31) / 32 * 32 * values / 2
+
     # Allocations round up to whole 32-slot chunks, which prompt attention
     # loads as tiles.
-    # 16-byte alignment lets prompt attention copy them in vector units.
     def ring_cache(vec, values, ring, position, value, cache = nil)
-      cache ||= begin
-        @words = (@words + 3) & ~3
-        state((ring + 31) / 32 * 32 * values / 2)
-      end
+      cache ||= session_state(ring_words(values, ring))
       record(0, (values + 63) / 64, 28, vec, cache, position, values, ring, value ? 1 : 0)
       cache
     end
@@ -800,7 +834,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       gate = matrix('attn_gate', x)
       sliding = sliding?(@layer)
       window = sliding ? meta('attention.sliding_window') : 0
-      ring = sliding ? [@capacity, window + RING_SLACK].min : 0
+      ring = sliding ? window_ring : 0
       rot = sliding ? meta('rope.dimension_count') : 0
       freq = sliding ? meta('rope.freq_base_swa') : meta('rope.freq_base')
       blocks = kvheads * dim / 32

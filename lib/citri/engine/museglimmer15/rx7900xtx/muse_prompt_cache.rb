@@ -23,6 +23,17 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         return total + (drafter ? drafter.arena_bytes : 0) unless share
         total + SharedRegion.extra_bytes(body, drafter) + drafter.ring_bytes
       end
+
+      # The memory of each session, of which bytes counts one.
+      def session_bytes = SessionSlots.bytes(body + [drafter].compact)
+
+      # How many sessions fit in limit bytes, leaving the image encoder its
+      # memory (0 without one), and how many do if it borrows the drafter's.
+      def sessions_in(limit, encoder)
+        return [1, 1] if share
+        borrowed = drafter ? drafter.arena_bytes - SessionSlots.bytes([drafter]) : 0
+        [encoder, [encoder-borrowed, 0].max].map { |room| 1 + [(limit-bytes-room)/session_bytes, 0].max }
+      end
     end
 
     def self.build(model, draft_model, capacity, share: false)
@@ -87,15 +98,19 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # share_drafter: the drafter's arena and the target's prefill workspaces
     # share device memory (SharedRegion); the drafter's features then wait
     # in a ring until decoding. build: graphs (from build) for the first
-    # bind, if its capacity and sharing match.
+    # bind, if its capacity and sharing match. gpu_sessions: the sessions that
+    # the GPU holds, one if the drafter shares memory.
     def initialize(model, vocab, capacity, draft: nil, gpu_index: nil, images: nil, image_token: nil, share_drafter: false,
-                   build: nil, **options)
+                   build: nil, gpu_sessions: 1, **options)
       super(capacity, **options)
+      @resident_sessions = gpu_sessions
       @model, @vocab, @gpu_index, @images, @image_token = model, vocab, gpu_index, images, image_token
       @draft_model = GGUF.new(draft) if draft
       @share_drafter = share_drafter && !!draft
       @build = build
     end
+
+    attr_reader :resident_sessions
 
     # Without images (when the image encoder cannot fit).
     def disable_images
@@ -137,8 +152,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @lifetime = nil
     end
 
-    def bind(sampling, _prompt_tokens)
+    def bind(sampling, _prompt_tokens, slot: 0)
       open_graphs unless @target
+      @slots&.use(slot)
       @target.sampling = sampling
     end
 
@@ -156,23 +172,30 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       # With images encoded on the GPU, the drafter stays in a region of its
       # own when it does not share one, so that the encoder can take its
       # memory (make_room).
+      @slots = SessionSlots.new(build.body + [build.drafter].compact, @resident_sessions) unless @share_drafter
       @region = if @share_drafter
                   SharedRegion.new(graphs, build.drafter)
                 elsif build.drafter && @images
-                  SharedRegion.new([], build.drafter)
+                  SharedRegion.new([], build.drafter, slots: true)
                 end
       taps = @draft_model ? @draft_model.metadata.fetch('dflash.target_layers') : []
       MuseVerifier.open(@model, @capacity, taps: taps, batch: MuseGlimmer::RING_SLACK,
                         gpu_index: @gpu_index, lifetime: @lifetime, graphs: graphs, region: (@region if @share_drafter),
-                        ring: (window if @share_drafter)) do |target|
+                        ring: (window if @share_drafter), slots: @slots) do |target|
         @target = target
         target.set_images(@images, @image_token) if @images
         if @draft_model
-          MuseDraft.open(@draft_model, @model, @capacity, target, lifetime: @lifetime, graph: build.drafter, region: @region) do |d|
-            @drafter = @region ? ResidentDrafter.new(d) : d
+          MuseDraft.open(@draft_model, @model, @capacity, target, lifetime: @lifetime, graph: build.drafter, region: @region, slots: @slots) do |d|
+            @drafter = @region ? ResidentDrafter.new(d, rings_stay: !!@slots) : d
           end
         end
       end
+      # The upload clears the first one.
+      (1...@resident_sessions).each do |slot|
+        @target.rewind(0, nil, slot: slot)
+        @drafter&.rewind(nil, slot: slot)
+      end
+      @slots&.use(0)
       if @images
         @vram = VRAMCounter.new(Compute.pci_address(@target.context))
         @images.gpu_address = @vram.address
@@ -224,7 +247,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def excluded(timings, &work) = timings ? timings.excluded(&work) : yield
 
     # The drafter needs the features of the last positions of its window.
-    def prefill_segment(ids, pos, stop, timings)
+    def prefill_segment(ids, pos, stop, timings, slot: 0)
+      @slots&.use(slot)
       # The images prefill will reach, encoded before it starts, since the
       # encoder may take the drafter's memory (make_room). Encoding is
       # neither prefill nor decode.
@@ -257,8 +281,15 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
           from = [tail, first].max
           @drafter.inject(from, from-first, first+n-from) if first+n > from
         end
-        yield_generation
+        take_turns
       end
+    end
+
+    # Lets another request use the GPU, and goes on in the slot that this one
+    # has then.
+    def take_turns
+      slot = yield_generation
+      @slots&.use(slot)
     end
 
     # With a shared region the drafter is out: the segment's rows that its
@@ -315,7 +346,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       end
     end
 
-    def decode(ids, boundary, limit, sampling, seed, timings, &emit)
+    def decode(ids, boundary, limit, sampling, seed, timings, slot: 0, &emit)
+      @slots&.use(slot)
       restore_text(timings)
       restore_drafter(boundary, timings) if @share_drafter
       rng = Random.new(seed)
@@ -325,7 +357,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       if @drafter
         _, _, drafted, accepted, = MuseDFlash.decode(@target, @drafter, @vocab, token, limit, @capacity, @target.widest, sampling, rng,
                                                      Random.new(seed ^ 0x85ebca6b), DFlash2::MIN_SURVIVAL,
-                                                     between: method(:yield_generation), &emit)
+                                                     between: method(:take_turns), &emit)
         timings&.record_drafts(drafted, accepted)
       else
         limit.times do |i|
@@ -334,7 +366,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
           sampling = sampling.after_token(token)
           next unless i+1 < limit
           token = sampling.sample(@target.step(token), rng)
-          yield_generation
+          take_turns
         end
       end
     end

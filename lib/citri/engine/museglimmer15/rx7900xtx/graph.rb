@@ -112,7 +112,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     # shared: contexts on the same device whose arenas the shaders read at
     # bindings 1, 2, ... (the first one's device is used). region: a
-    # SharedRegion that places part or all of this arena (resident only).
+    # SharedRegion or SessionSlots, or an array of them, that places part or all of this arena (resident only).
     def run(resident: false, previous: nil, gpu_index: nil, readback: true, last_prompt_lane: nil, lifetime: nil, shared: [],
             region: nil)
       paths = [decode_shader, attention_shader, 'prepare'].map { |k| shader_path(k) }
@@ -162,9 +162,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         arena[@table_offset*4, @tables.bytesize] = @tables
         @zero.each { |offset, n| arena[offset * 4, n * 4] = "\0" * (n * 4) }
         if resident
-          region&.place(self, ctx, lifetime)
+          regions = [region].flatten.compact
+          regions.each { |r| r.place(self, ctx, lifetime) }
           Compute.check(@owner ? Compute.upload_region(ctx,@owner.ctx,@region_start*4) : Compute.upload(ctx))
-          region&.keep(self, ctx)
+          regions.each { |r| r.keep(self, ctx) }
           ranges = [[@position,@batch]] + extra_inputs.map { |addr,n| [addr,n*@batch] }
           ranges << [@input,input_width*@batch] unless previous
           ranges << [@output,@output_size*@batch] if readback
