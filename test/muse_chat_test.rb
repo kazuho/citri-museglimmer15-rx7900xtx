@@ -86,6 +86,32 @@ class MuseChatTest < Minitest::Test
      block(invoke, '<atem:invoke>'), 'not a call'].each { |text| assert_nil chat.parse_calls(text), text }
   end
 
+  def test_parse_calls_recovers_from_drift
+    tools = [WEATHER, {'type'=>'function', 'function'=>{'name'=>'functions.get_time',
+             'parameters'=>{'type'=>'object', 'properties'=>{'city'=>{'type'=>'string'}}, 'required'=>['city']}}}]
+    chat = Citri::Engine::MuseGlimmer15::RX7900XTX::MuseChat.new([{'role'=>'user', 'content'=>'Hi'}], tools, 'auto', reasoning: 'low')
+    names = ->(text, recipient = nil) { chat.parse_calls(text, recipient)&.first&.map { |c| [c.dig(:function, :name), JSON.parse(c.dig(:function, :arguments))] } }
+    # Spaces inside tags, including around the colon.
+    assert_equal [['get_weather', {'city'=>'Paris'}]], names.(block(invoke).gsub('atem:', 'atem :').gsub('<atem', '< atem').gsub('</atem', '</ atem'))
+    # An invoke with no name takes the name of its recipient; without one, text.
+    assert_equal [['get_weather', {'city'=>'Paris'}]], names.(block(invoke.sub(' name="get_weather"', '')), 'get_weather')
+    assert_nil names.(block(invoke.sub(' name="get_weather"', '')))
+    # The bare name of a namespaced tool.
+    assert_equal [['functions.get_time', {'city'=>'Paris'}]], names.(block(invoke('get_time')))
+    # Junk or a broken parameter leaves the whole message as text: skipping
+    # it could drop an argument, cut a value short or lose the next call.
+    city, days = '<atem:parameter name="city">Paris</atem:parameter>', '<atem:parameter name="days">3</atem:parameter>'
+    ["junk\n#{city}", "#{city}\njunk\n#{days}", "<atem:parameter name=\"city\">a</atem:parameter> b</atem:parameter>\n#{days}",
+     "#{city}\n<atem:parameter name=\"days\">3"].each do |args|
+      assert_nil names.(block("<atem:invoke name=\"get_weather\">\n#{args}\n</atem:invoke>")), args
+    end
+    # A value may show a parameter's tag.
+    shown = 'see <atem:parameter name="days">3'
+    assert_equal [['get_weather', {'city'=>shown}]], names.("Hi\n#{block(invoke('get_weather', shown))}")
+    # A call cut off by max_tokens stays text.
+    assert_nil names.(block(invoke)[0...-30])
+  end
+
   # The server maps a Muse turn's messages to reasoning, content and calls.
   START, BODY, ENDING = 900, 901, 902
   PIECES = {START=>'<|start|>', BODY=>'<|message|>', ENDING=>'<|eom|>'}.freeze
@@ -133,6 +159,9 @@ class MuseChatTest < Minitest::Test
     calls = choice['message']['tool_calls']
     assert_equal ['Two cities.', 'tool_calls'], [choice['message']['content'], choice['finish_reason']]
     assert_equal %w[Paris Rome], calls.map { |c| JSON.parse(c.dig('function', 'arguments'))['city'] }
+    # A call with no name takes the recipient's.
+    choice = reply([0, BODY, 1], ['assistant to=get_weather', block(invoke.sub(' name="get_weather"', ''))], tools: [WEATHER], tolerant: true)
+    assert_equal 'get_weather', choice.dig('message', 'tool_calls', 0, 'function', 'name')
     cut = body[0, body.index('Rome')+2]
     choice = reply([0, BODY, 1], ['assistant to=get_weather', cut], tools: [WEATHER], tolerant: true)
     assert_equal [cut, nil], choice['message'].values_at('content', 'tool_calls')

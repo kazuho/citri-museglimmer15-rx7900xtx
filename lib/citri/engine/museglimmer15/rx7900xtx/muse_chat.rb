@@ -107,25 +107,26 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
 
     QUOTED = %q{(?:"([^"]*)"|'([^']*)')}
-    INVOKE = /<\s*atem:\s*invoke\s+name\s*=\s*#{QUOTED}\s*>\s*/
-    INVOKE_END = %r{\A<\s*/\s*atem:\s*invoke\s*>}
-    PARAMETER = %r{\A<\s*atem:\s*parameter\s+name\s*=\s*#{QUOTED}\s*>(.*?)<\s*/\s*atem:\s*parameter\s*>\s*}m
-    BLOCK_TAG = %r{\s*<\s*/?\s*atem:\s*function_calls\s*>\s*}
+    INVOKE = /<\s*atem\s*:\s*invoke(?:\s+name\s*=\s*#{QUOTED})?\s*>\s*/
+    INVOKE_END = %r{\A<\s*/\s*atem\s*:\s*invoke\s*>}
+    PARAMETER = %r{\A<\s*atem\s*:\s*parameter\s+name\s*=\s*#{QUOTED}\s*>(.*?)<\s*/\s*atem\s*:\s*parameter\s*>\s*}m
+    BLOCK_TAG = %r{\s*<\s*/?\s*atem\s*:\s*function_calls\s*>\s*}
     # Any other tag, or the start of one at the end of the text.
-    OTHER_TAG = %r{<\s*/?\s*(?:atem:|(?:a(?:t(?:em?)?)?)?\z)}
+    OTHER_TAG = %r{<\s*/?\s*(?:atem\s*:|(?:a(?:t(?:em?)?)?)?\z)}
 
-    # The function calls of a message to a tool recipient that parse_call
-    # refuses, and the text around them: several calls, spaces inside tags,
-    # single quotes, and names with a namespace that no tool has. Nil unless
-    # every call in the message is complete and names a known function, so
-    # that no call is lost and none runs with part of its arguments.
-    def parse_calls(text)
+    # The function calls of a message to RECIPIENT that parse_call refuses,
+    # and the text around them: several calls, spaces inside tags, single
+    # quotes, names that differ from a tool's in their namespace, and calls
+    # with no name, which take the recipient's. Nil unless every call in the
+    # message is complete and names a known function, so that no call is lost
+    # and none runs with part of its arguments. After a broken parameter,
+    # values cannot be told from tags, so none is skipped.
+    def parse_calls(text, recipient = nil)
       calls, around, rest = [], +'', text
       while (invoke = INVOKE.match(rest))
         around << invoke.pre_match
-        name = unescape(invoke[1] || invoke[2])
-        name = name.split('.').last unless @schemas.key?(name)
-        return unless @schemas.key?(name)
+        name = resolve_name(invoke[1] || invoke[2] || recipient)
+        return unless name
         args, rest = arguments(name, invoke.post_match, PARAMETER)
         return unless (closing = INVOKE_END.match(rest))
         calls << function_call(name, args)
@@ -167,6 +168,18 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         text = param.post_match
       end
       [args, text]
+    end
+
+    # A tool name as written, resolved against the known tools: exact, the
+    # bare name of a namespaced tool or the reverse, or a unique suffix.
+    # Nil when nothing or more than one tool matches.
+    def resolve_name(written)
+      return unless written
+      name = unescape(written)
+      return name if @schemas.key?(name)
+      hits = @schemas.keys.select { |k| k == name.split('.').last || name == k.split('.').last }
+      hits = @schemas.keys.select { |k| k.end_with?(".#{name}") || name.end_with?(".#{k}") } if hits.empty?
+      hits.first if hits.size == 1
     end
 
     def function_call(name, args)
