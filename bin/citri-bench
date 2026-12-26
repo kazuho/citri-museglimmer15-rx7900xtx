@@ -70,7 +70,7 @@ begin
 rescue LoadError => e
   abort "#{e.message} (gem install citri, or set RUBYLIB to the lib directory of a checkout of the citri core)"
 end
-abort 'citri 0.1.4 or later is required' unless Citri::OpenAI::Timings.method_defined?(:record_drafts)
+abort 'citri 0.2.0 or later is required' unless Citri::PromptCache.method_defined?(:resident_sessions)
 Muse = Citri::Engine::MuseGlimmer15::RX7900XTX
 options[:model] ||= Muse::Models.resolve(Muse::Models::DEFAULT, false, false, nil).first
 draft = options.fetch(:draft, File.join(File.dirname(options[:model]), "dflash-#{File.basename(options[:model])}")) if mode == 'dflash'
