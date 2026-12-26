@@ -98,14 +98,16 @@ class MuseChatTest < Minitest::Test
     assert_nil names.(block(invoke.sub(' name="get_weather"', '')))
     # The bare name of a namespaced tool.
     assert_equal [['functions.get_time', {'city'=>'Paris'}]], names.(block(invoke('get_time')))
-    # Junk and a broken optional parameter between complete ones.
-    drifted = "<atem:function_calls>\n<atem:invoke name=\"get_weather\">junk\n" +
-              "<atem:parameter name=\"days\">3\n<atem:parameter name=\"city\">Paris</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"
-    assert_equal [['get_weather', {'city'=>'Paris'}]], names.(drifted)
-    # A skipped required parameter leaves the whole message as text.
-    broken = "<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n" +
-             "<atem:parameter name=\"city\">Paris\n<atem:parameter name=\"days\">3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"
-    assert_nil names.(broken)
+    # Junk or a broken parameter leaves the whole message as text: skipping
+    # it could drop an argument, cut a value short or lose the next call.
+    city, days = '<atem:parameter name="city">Paris</atem:parameter>', '<atem:parameter name="days">3</atem:parameter>'
+    ["junk\n#{city}", "#{city}\njunk\n#{days}", "<atem:parameter name=\"city\">a</atem:parameter> b</atem:parameter>\n#{days}",
+     "#{city}\n<atem:parameter name=\"days\">3"].each do |args|
+      assert_nil names.(block("<atem:invoke name=\"get_weather\">\n#{args}\n</atem:invoke>")), args
+    end
+    # A value may show a parameter's tag.
+    shown = 'see <atem:parameter name="days">3'
+    assert_equal [['get_weather', {'city'=>shown}]], names.("Hi\n#{block(invoke('get_weather', shown))}")
     # A call cut off by max_tokens stays text.
     assert_nil names.(block(invoke)[0...-30])
   end
@@ -157,6 +159,9 @@ class MuseChatTest < Minitest::Test
     calls = choice['message']['tool_calls']
     assert_equal ['Two cities.', 'tool_calls'], [choice['message']['content'], choice['finish_reason']]
     assert_equal %w[Paris Rome], calls.map { |c| JSON.parse(c.dig('function', 'arguments'))['city'] }
+    # A call with no name takes the recipient's.
+    choice = reply([0, BODY, 1], ['assistant to=get_weather', block(invoke.sub(' name="get_weather"', ''))], tools: [WEATHER], tolerant: true)
+    assert_equal 'get_weather', choice.dig('message', 'tool_calls', 0, 'function', 'name')
     cut = body[0, body.index('Rome')+2]
     choice = reply([0, BODY, 1], ['assistant to=get_weather', cut], tools: [WEATHER], tolerant: true)
     assert_equal [cut, nil], choice['message'].values_at('content', 'tool_calls')
