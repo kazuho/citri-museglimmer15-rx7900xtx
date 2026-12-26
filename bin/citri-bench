@@ -141,7 +141,7 @@ else
   # The rounds and their times, which the server's timings do not carry.
   rounds = nil
   Muse::MuseDFlash.singleton_class.prepend(Module.new do
-    define_method(:decode) { |*args, &emit| rounds = super(*args, &emit) }
+    define_method(:decode) { |*args, **options, &emit| rounds = super(*args, **options, &emit) }
   end)
   # One checkpoint, at the prompt's end, to decode from again: others would
   # only slow prefill.
