@@ -150,6 +150,23 @@ class MuseChatTest < Minitest::Test
     assert_equal ['think', 'Done.', 'stop'], [*choice['message'].values_at('reasoning_content', 'content'), choice['finish_reason']]
   end
 
+  # The prompt cache learns where the system message ends, but not for raw
+  # completions, which have none.
+  def test_the_end_of_the_system_message
+    [[true, 3], [false, nil]].each do |chat, expected|
+      server = Citri::Engine::MuseGlimmer15::RX7900XTX.allocate
+      given = :none
+      cache = Object.new
+      cache.define_singleton_method(:generate) { |_ids, _limit, system_end:, **| given = system_end }
+      server.instance_variable_set(:@cache, cache)
+      server.instance_variable_set(:@turn_end, 903)
+      conversation = Citri::Engine::MuseGlimmer15::RX7900XTX::MuseChat.new([{'role'=>'user', 'content'=>'Hi'}], [], 'auto', reasoning: 'low') if chat
+      prepared = Citri::Engine::MuseGlimmer15::RX7900XTX::Prepared.new([1, 2, 903, 4, 903, 5], nil, conversation, {})
+      server.complete(prepared, Citri::OpenAI::Request.new(stops: [], reuse: true), 0, Citri::OpenAI::Timings.new) {}
+      assert_equal [expected], [given]
+    end
+  end
+
   def test_tolerant_tool_calls_are_an_option
     body = "Two cities.\n#{block(invoke, invoke('get_weather', 'Rome'))}"
     pieces = ['assistant to=get_weather', body]

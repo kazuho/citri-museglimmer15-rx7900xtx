@@ -91,7 +91,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     @vocab = Vocab.open(model)
     # Longest first, the order in which llama.cpp matches them.
     @specials = Chat.index_specials(Vocab.specials(@vocab).sort_by { |_, text, _| -text.bytesize })
-    @message_start, @message_body, @message_end = %w[<|start|> <|message|> <|eom|>].map { |s| Vocab.tokens(@vocab, s, true, false).fetch(0) }
+    @message_start, @message_body, @message_end, @turn_end = %w[<|start|> <|message|> <|eom|> <|eot|>].map { |s| Vocab.tokens(@vocab, s, true, false).fetch(0) }
     @image_token = Vocab.tokens(@vocab, MuseChat::IMAGE_TOKEN, true, false).fetch(0)
     @images = Images.new(mmproj, @vocab, @model.metadata.fetch('muse-glimmer.embedding_length')) if mmproj
     build, sessions = plan_memory(draft, gpu_index, requested, explicit, share_drafter, gpu_sessions)
@@ -233,7 +233,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       output = nil
     end
     reason = with_images_of(prepared) { catch(:stop) do
-      @cache.generate(ids, limit, sampling: prepared.sampling, seed: request.seed, reuse: request.reuse,
+      # Every chat starts with a system message, which ends at the first <|eot|>:
+      # the text of messages has none.
+      system_end = ids.index(@turn_end)&.succ if conversation
+      @cache.generate(ids, limit, sampling: prepared.sampling, seed: request.seed, reuse: request.reuse, system_end: system_end,
                       timings: timings) do |id|
         timings.record_token
         if conversation && id == @message_body && header

@@ -293,8 +293,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     end
 
     # With a shared region the drafter is out: the segment's rows that its
-    # window will need go to the feature ring, injected once the prompt's
-    # last segment is done.
+    # window will need go to the feature ring, injected at the end of
+    # the system message and of the prompt.
     def prefill_shared(ids, pos, stop, timings)
       window = self.window
       excluded(timings) do
@@ -324,9 +324,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         from = stop-window
       end
       @drafter.deferred = [from, stop]
-      # The checkpoint after the prompt's last segment must hold a current
-      # drafter (see Citri::PromptCache), so the drafter comes back now.
-      restore_drafter(stop, timings) if stop == ids.size-1
+      # The checkpoints after the prompt's last segment and the system message
+      # must hold a current drafter (see Citri::PromptCache), so the drafter
+      # comes back now.
+      restore_drafter(stop, timings) if stop == ids.size-1 || stop == @system_end
     end
 
     # The drafter back in the region, with the features the prompt left.
