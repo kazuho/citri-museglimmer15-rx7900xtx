@@ -90,7 +90,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     @draft = draft
     @vocab = Vocab.open(model)
     # Longest first, the order in which llama.cpp matches them.
-    @specials = Vocab.specials(@vocab).sort_by { |_, text, _| -text.bytesize }
+    @specials = Chat.index_specials(Vocab.specials(@vocab).sort_by { |_, text, _| -text.bytesize })
     @message_start, @message_body, @message_end = %w[<|start|> <|message|> <|eom|>].map { |s| Vocab.tokens(@vocab, s, true, false).fetch(0) }
     @image_token = Vocab.tokens(@vocab, MuseChat::IMAGE_TOKEN, true, false).fetch(0)
     @images = Images.new(mmproj, @vocab, @model.metadata.fetch('muse-glimmer.embedding_length')) if mmproj

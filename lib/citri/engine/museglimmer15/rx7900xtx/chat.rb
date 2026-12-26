@@ -74,6 +74,41 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       sampling.format_prompt(header + "<|im_end|>\n" + turns.join)
     end
 
+    # Angle-bracket delimiters without interior brackets cannot overlap.
+    # Scan the unmarked bytes once and hand the matches to the existing
+    # tokenizer, which still enforces the boundaries of message text.
+    class SpecialIndex
+      # Possessive, as backtracking takes memory for each byte. What ends in
+      # another way than |> is not in the index.
+      DELIMITER = /<\|[^<>]++>/n
+
+      def initialize(entries)
+        @entries = entries.freeze
+      end
+
+      def candidates(text)
+        found = {}
+        text.scan(DELIMITER) do |key|
+          entry = @entries[key]
+          found[key] = entry if entry
+        end
+        found.values
+      end
+    end
+    private_constant :SpecialIndex
+
+    def self.index_specials(specials)
+      entries = {}
+      specials.each do |entry|
+        id, special, user_defined = entry
+        key = special.b
+        return specials unless id.is_a?(Integer) && /\A<\|[^<>]+\|>\z/n.match?(key) && !entries.key?(key)
+
+        entries[key.freeze] = [id, key, user_defined].freeze
+      end
+      SpecialIndex.new(entries)
+    end
+
     # The tokens of a prompt rendered by #prompt. As llama.cpp does, the text of
     # special tokens (SPECIALS, from Vocab.specials) is matched first, longest
     # first, and the text between them is tokenized as ordinary text. Within
@@ -93,6 +128,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         position = close + 1
       end
       text << marked.byteslice(position, marked.bytesize - position)
+      specials = specials.candidates(text) if specials.is_a?(SpecialIndex)
       inside = ->(from, to) do
         i = spans.bsearch_index { |_, finish| finish > from }
         i && spans[i][0] < to
