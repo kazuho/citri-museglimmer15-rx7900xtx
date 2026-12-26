@@ -12,6 +12,7 @@ class ChatSpecialsTest < Minitest::Test
     index = Chat.index_specials(specials)
     assert_equal [specials.last], index.candidates('<|unknown|><|eot|><|eot|>'.b)
     assert_empty index.candidates('plain text'.b)
+    assert_equal [specials.last], index.candidates('<|start><|start|<|<|eot|><|start| >'.b)
   end
 
   def test_index_preserves_marked_boundaries

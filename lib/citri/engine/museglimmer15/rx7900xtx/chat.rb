@@ -78,7 +78,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # Scan the unmarked bytes once and hand the matches to the existing
     # tokenizer, which still enforces the boundaries of message text.
     class SpecialIndex
-      DELIMITER = /<\|[^<>]+\|>/n
+      # Possessive, as backtracking takes memory for each byte. What ends in
+      # another way than |> is not in the index.
+      DELIMITER = /<\|[^<>]++>/n
 
       def initialize(entries)
         @entries = entries.freeze
