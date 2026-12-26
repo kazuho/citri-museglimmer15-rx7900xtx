@@ -37,15 +37,36 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # [ranges, nil] for the prompt cache.
     def snapshot(slot: nil)
       @slots&.use(slot) if slot
+      wait_async_inject
       flush_injection
       Compute.check(Compute.run_chain([@ctx], 1, Compute::SAVE_STATE))
       [Compute.read_state(@arena, @graph.state_ranges), nil]
+    end
+
+    def begin_snapshot(slot: nil)
+      @slots&.use(slot) if slot
+      flush_injection
+      arena, ranges, ctx = @arena, @graph.state_ranges, @ctx
+      if ENV['CITRI_ASYNC_SNAPSHOT'] == '1'
+        Compute.check(Compute.run_chain_async([ctx], 1, Compute::SAVE_STATE))
+        return -> { Compute.check(Compute.wait_async(ctx)); [Compute.read_state(arena, ranges), nil] }
+      end
+      Compute.check(Compute.run_chain([ctx], 1, Compute::SAVE_STATE))
+      -> { [Compute.read_state(arena, ranges), nil] }
+    end
+
+    # Wait for an inject submitted without waiting (see forecast async:).
+    def wait_async_inject
+      return unless @async_inject
+      @async_inject = false
+      Compute.check(Compute.wait_async(@ctx))
     end
 
     # Rings from a snapshot, or cleared (nil): a cleared drafter sees no
     # context until rows are injected again.
     def rewind(snapshot, slot: nil)
       @slots&.use(slot) if slot
+      wait_async_inject
       @pending = nil
       Compute.write_state(@arena, @graph.state_ranges, snapshot&.first)
       Compute.check(Compute.run_chain([@ctx], 1, Compute::LOAD_STATE))
@@ -81,7 +102,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         if defer && n == count
           @pending = [position, first, n]
         else
-          forecast([position+i, first+i, n], position+i, 0, MuseDrafter::INJECT_MODE)
+          last = i + MuseDrafter::BLOCK >= count
+          forecast([position+i, first+i, n], position+i, 0, MuseDrafter::INJECT_MODE,
+                   async: last && ENV['CITRI_ASYNC_INJECT'] == '1')
         end
       end
     end
@@ -115,7 +138,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     private
 
-    def forecast(rows, pos, anchor, mode = 1)
+    def forecast(rows, pos, anchor, mode = 1, async: false)
+      wait_async_inject
       position, first, count = rows || [pos+MuseDrafter::BLOCK-1, 0, 0]
       # Without rows, row 0 writes into a block slot the forecast overwrites.
       # Rows past the count repeat the last position, which writes no K/V.
@@ -129,7 +153,12 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         @arena[@graph.anchor*4, 4] = [anchor].pack('L<')
       end
       t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-      Compute.check(Compute.run_chain([@ctx], 1, mode, true))
+      if async
+        Compute.check(Compute.run_chain_async([@ctx], 1, mode))
+        @async_inject = true
+      else
+        Compute.check(Compute.run_chain([@ctx], 1, mode, true))
+      end
       key = mode == 1 ? :run : :inject
       @seconds[key] += Process.clock_gettime(Process::CLOCK_MONOTONIC)-t
       @seconds[mode == 1 ? :runs : :injections] += 1

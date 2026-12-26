@@ -59,9 +59,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # the operands of both apart; schedule_prompt_attention swaps the two.
     def prompt_operations
       @gates_beside_attention = {}
-      return super unless @batch.between?(2, 16)
+      beside = @batch.between?(2, 16) || (@batch >= 64 && ENV['CITRI_GATE_BESIDE'] != '0')
+      return super unless beside
       ops = super.dup
-      ops.select { |kernel, _, args| kernel == 1 && (@batch <= 8 || args[10].zero?) }.each do |attention|
+      ops.select { |kernel, _, args| kernel == 1 && (@batch <= 8 || @batch >= 64 || args[10].zero?) }.each do |attention|
         at = ops.index { |op| op.equal?(attention) }
         gate = ops[at+1][2][2]
         from = ops[0...at].rindex { |kernel, _, args| kernel.is_a?(Integer) && kernel >= KERNELS.size && args[2] == gate }
@@ -298,6 +299,22 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       use(slot)
       Compute.check(Compute.run_chain(@chain, @active.size-1, Compute::SAVE_STATE))
       [@active[0...-1].flat_map { |g, _, arena| Compute.read_state(arena, g.state_ranges) }, nil]
+    end
+
+    # SAVE_STATE copies the rings to host staging now; the callable reads
+    # them out (the slow part) on the prompt cache's thread while the next
+    # segment prefills. Nothing else writes the staging until the cache
+    # joins that thread before the next snapshot.
+    def begin_snapshot(slot: nil)
+      use(slot)
+      groups = @active[0...-1].map { |g, _, arena| [g.state_ranges, arena] }
+      if ENV['CITRI_ASYNC_SNAPSHOT'] == '1'
+        Compute.check(Compute.run_chain_async(@chain, @active.size-1, Compute::SAVE_STATE))
+        first = @chain[0]
+        return -> { Compute.check(Compute.wait_async(first)); [groups.flat_map { |ranges, arena| Compute.read_state(arena, ranges) }, nil] }
+      end
+      Compute.check(Compute.run_chain(@chain, @active.size-1, Compute::SAVE_STATE))
+      -> { [groups.flat_map { |ranges, arena| Compute.read_state(arena, ranges) }, nil] }
     end
 
     # Back to `position`, whose snapshot holds the rings there (nil resets

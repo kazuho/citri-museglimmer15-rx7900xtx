@@ -133,7 +133,7 @@ typedef struct {
     Compute *owner;
 } Submission;
 
-enum { SUBMIT_RUN, SUBMIT_FINISH, SUBMIT_DRAFT, SUBMIT_UPLOAD, SUBMIT_CHAIN, SUBMIT_TARGET };
+enum { SUBMIT_RUN, SUBMIT_FINISH, SUBMIT_DRAFT, SUBMIT_UPLOAD, SUBMIT_CHAIN, SUBMIT_TARGET, SUBMIT_CHAIN_ASYNC, SUBMIT_WAIT_ASYNC };
 
 static void *submit_body(void *data) {
     Submission *s = data;
@@ -143,6 +143,8 @@ static void *submit_body(void *data) {
     case SUBMIT_DRAFT: s->status = citri_run_draft(s->c, s->mode); break;
     case SUBMIT_UPLOAD: s->status = citri_upload_region(s->c, s->owner, s->mode); break;
     case SUBMIT_CHAIN: s->status = citri_run_chain(s->items, s->count, (int)s->mode, s->poll); break;
+    case SUBMIT_CHAIN_ASYNC: s->status = citri_run_chain_async(s->items, s->count, (int)s->mode); break;
+    case SUBMIT_WAIT_ASYNC: s->status = citri_wait_async(s->c); break;
     case SUBMIT_TARGET:
         s->status = citri_run_target(s->items, s->count, s->head, s->mode, s->restore, s->checkpoint);
         break;
@@ -167,6 +169,24 @@ static VALUE run_chain(int argc, VALUE *argv, VALUE self) {
     VALUE status = submit(&s);
     RB_ALLOCV_END(storage);
     return status;
+}
+
+/* run_chain_async(contexts, count, mode): submit without waiting. */
+static VALUE run_chain_async(VALUE self, VALUE array, VALUE count, VALUE mode) {
+    unsigned n = chain_count(array, count);
+    VALUE storage;
+    Compute **items = RB_ALLOCV_N(Compute *, storage, n);
+    chain(array, items, n);
+    Submission s = {.kind = SUBMIT_CHAIN_ASYNC, .items = items, .count = n, .mode = (uint32_t)NUM2INT(mode)};
+    VALUE status = submit(&s);
+    RB_ALLOCV_END(storage);
+    return status;
+}
+
+/* wait_async(context): wait for a chain submitted with run_chain_async. */
+static VALUE wait_async(VALUE self, VALUE ctx) {
+    Submission s = {.kind = SUBMIT_WAIT_ASYNC, .c = gpu(ctx)};
+    return submit(&s);
 }
 
 static VALUE run_target(VALUE self, VALUE array, VALUE count, VALUE head, VALUE mode, VALUE restore, VALUE checkpoint) {
@@ -477,6 +497,8 @@ void citri_init_compute(VALUE citri) {
     rb_define_singleton_method(mod, "compact_staging", compact, 3);
     rb_define_singleton_method(mod, "transfer_address", transfer, 3);
     rb_define_singleton_method(mod, "run_chain", run_chain, -1);
+    rb_define_singleton_method(mod, "run_chain_async", run_chain_async, 3);
+    rb_define_singleton_method(mod, "wait_async", wait_async, 1);
     rb_define_singleton_method(mod, "run_target", run_target, 6);
     rb_define_singleton_method(mod, "workspace_masks", r_workspace_masks, 3);
     rb_define_singleton_method(mod, "device_name", r_device_name, 1);
