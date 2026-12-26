@@ -469,14 +469,14 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # The RX 7900 XTX holds 144 of these workgroups at a time. A full cache
     # gets 192 (96 for up to eight rows, whose workgroups take twice the
     # heads): 32 splits left processors idle, and 72 cost more to merge.
-    FULL_SPLIT = 8192
+    FULL_SPLIT = Integer(ENV.fetch('CITRI_FULL_SPLIT', '4096'))
     SHORT_SPLITS = 32
     SHORT_FULL_SPLITS = 48
     # A full cache longer than FULL_SPLITS fixed splits (262,144 positions)
     # splits the positions a batch has written instead, as short batches do:
     # fixed splits there would mostly be empty, and their partials would
     # leave room for fewer prompt rows per pass.
-    FULL_SPLITS = 32
+    FULL_SPLITS = Integer(ENV.fetch('CITRI_FULL_SPLITS', '3'))
     def matrix_prompt_attention? = (@batch % 16).zero? || @batch < 16
     def written_splits?(args) = args[10].zero? && @batch > 16 && matrix_prompt_attention? &&
                                 (@capacity + FULL_SPLIT - 1) / FULL_SPLIT > FULL_SPLITS
