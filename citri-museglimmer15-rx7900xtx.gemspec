@@ -14,7 +14,7 @@ Gem::Specification.new do |s|
   raise "Run rake gem to pin the submodules in #{ext}/submodules.pin" unless File.file?("#{ext}/submodules.pin")
   s.files = Dir['lib/**/*.rb', "#{ext}/**/*", 'shaders/**/*', 'src/**/*', 'Rakefile', 'LICENSE', 'README.md']
   s.extensions = ["#{ext}/extconf.rb"]
-  s.add_dependency 'citri', '~> 0.2'
+  s.add_dependency 'citri', '~> 0.2', '>= 0.2.1'
   # gem install runs rake compile.
   s.add_dependency 'rake', '~> 13.0'
 end

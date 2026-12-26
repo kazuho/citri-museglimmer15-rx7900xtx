@@ -66,7 +66,7 @@ task test: :native do
     ENV['RUBYLIB'] = [core, ENV['RUBYLIB']].compact.join(File::PATH_SEPARATOR)
   else
     # Fail here if no installed core is recent enough (as the gemspec requires).
-    gem 'citri', '~> 0.2'
+    gem 'citri', '~> 0.2', '>= 0.2.1'
   end
   Dir['test/*_test.rb'].sort.each { |file| ruby file }
 end
