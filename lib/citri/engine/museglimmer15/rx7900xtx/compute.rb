@@ -28,9 +28,12 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       ranges.map { |offset,words| arena[offset*4,words*4] }
     end
 
+    ZEROES = {}
     def self.write_state(arena, ranges, data)
       ranges.each_with_index do |(offset,words),i|
-        arena[offset*4,words*4] = data ? data.fetch(i) : "\0" * (words*4)
+        # Reuse zero strings: restore(0) otherwise allocates the whole
+        # ~140 MiB state size on every fresh conversation.
+        arena[offset*4,words*4] = data ? data.fetch(i) : (ZEROES[words] ||= ("\0" * (words*4)).freeze)
       end
     end
 
