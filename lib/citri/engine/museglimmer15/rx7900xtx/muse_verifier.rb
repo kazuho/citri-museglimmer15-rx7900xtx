@@ -15,13 +15,16 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     TAIL_MODES = {128=>26, 256=>27, 384=>28}.freeze
     # Moves the accepted rows of a verification that branched (muse_move_rows).
     MOVE_MODE = 5
+    # Linear prompt tails use modes 6..12, separate from speculative trees.
+    FUSED_MODES = (2..8).zip(6..12).to_h.freeze
     attr_reader :tap
 
-    def verification_times(ctx, width) = prompt_times(ctx, *@verify.fetch(width))
+    def verification_times(ctx, width) = prompt_times(ctx, *@verify.fetch([width, WIDTH_MODES.fetch(width)]))
 
     # Whether sixteen rows read each weight once (muse_verify_int8, for Q4_K
     # with one scale per super-block); other formats take the generic tiles.
     def wide? = !@tiled
+    def tail_supported? = @tail_supported && wide?
 
     def self.groups(model, capacity, taps:, batch:, candidates: Sampling::CANDIDATES, split_temporaries: false)
       body(model, capacity, taps: taps, batch: batch, split_temporaries: split_temporaries) +
@@ -91,7 +94,23 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       return super unless @gates_beside_attention.key?(args.object_id)
       gate = @prompt_dispatches.pop
       at = @prompt_dispatches.size
-      super
+      if @tail_schedule
+        # Keep the prefill rows on their original attention schedule. The
+        # last row uses the same tiles and FP32 attention as step().
+        width = @batch
+        @batch -= 1
+        if @batch == 1
+          prompt_op(1, groups, args, 0, 1)
+          prompt_op(0, heads, merge, 0, 1)
+        else
+          super
+        end
+        @batch = width
+        prompt_op(1, groups, args, width-1, 1)
+        prompt_op(0, heads, merge, width-1, 1)
+      else
+        super
+      end
       @prompt_dispatches[at][4] = true
       @prompt_dispatches.insert(at+1, gate)
     end
@@ -160,16 +179,24 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         next if width >= widest
         @batch = width
         super
-        @tails[width] = [@prompt_base, @prompt_params, @prompt_dispatches]
+        @tails[[width, TAIL_MODES.fetch(width)]] = [@prompt_base, @prompt_params, @prompt_dispatches]
       end
       @param_prefixes = nil
       @prefill_span = [prefill_first, @words]
       @verify = {}
-      WIDTH_MODES.each_key do |width|
-        @batch = width
-        super
-        @verify[width] = [@prompt_base, @prompt_params, @prompt_dispatches]
+      @tail_supported = !@split_temporaries && @model.recode? && ENV['CITRI_MUSE_VERIFY_ROWS'] != '0' &&
+                        ENV['CITRI_MUSE_VERIFY_TILE'] != '1'
+
+      [WIDTH_MODES, FUSED_MODES].each do |modes|
+        @tail_schedule = modes == FUSED_MODES
+        next if @tail_schedule && !tail_supported?
+        modes.each do |width, mode|
+          @batch = width
+          super
+          @verify[[width, mode]] = [@prompt_base, @prompt_params, @prompt_dispatches]
+        end
       end
+      @tail_schedule = false
       @batch = widest
       @prompt_base, @prompt_params, @prompt_dispatches = main
     end
@@ -220,8 +247,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     def record_extra_schedules(ctx, previous, readback)
       super
-      @verify.merge(@tails).each do |width, (_, _, dispatches)|
-        mode = WIDTH_MODES.fetch(width) { TAIL_MODES.fetch(width) }
+      @verify.merge(@tails).each do |(width, mode), (_, _, dispatches)|
         Compute.check(Compute.begin_extra(ctx, mode-2))
         record_prompt_rows(ctx, previous, width, dispatches)
         Compute.output(ctx, @output*4, width*@output_size*4) if readback
@@ -415,6 +441,14 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       sums = Hash.new(0.0)
       @active.each { |g, ctx, _| g.verification_times(ctx, width).each { |name, ms| sums[name] += ms } }
       sums
+    end
+
+    def tail_supported? = @active.all? { |g, _, _| g.tail_supported? }
+
+    def step_tail(ids)
+      row = forward(ids, MuseVerifierGraph::FUSED_MODES.fetch(ids.size), true).last
+      @tokens&.concat(ids)
+      row
     end
 
     def step(id)

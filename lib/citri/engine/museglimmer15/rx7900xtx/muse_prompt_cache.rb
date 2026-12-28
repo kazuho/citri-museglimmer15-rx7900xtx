@@ -266,23 +266,25 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       kept = state_bytes <= @budget && checkpoint_plan[stop]
       tail = (kept ? stop : ids.size-1)-(window || 0)
       @target.prefill(ids.slice(pos, stop-pos), tails: true) do |first, n|
-        begin
-          timings&.advance_prompt(n)
-        rescue Cancelled
-          # The drafter may have skipped the prefix of this segment.
-          if @drafter
-            @target.rewind(0, nil)
-            @drafter.rewind(nil)
-            self.checkpoints = {}
-          end
-          raise
-        end
+        advance_prefill(timings, n)
         if @drafter
           from = [tail, first].max
           @drafter.inject(from, from-first, first+n-from) if first+n > from
         end
         take_turns
       end
+    end
+
+    # A cancellation before injection leaves the drafter behind the target.
+    def advance_prefill(timings, n)
+      timings&.advance_prompt(n)
+    rescue Cancelled
+      if @drafter
+        @target.rewind(0, nil)
+        @drafter.rewind(nil)
+        self.checkpoints = {}
+      end
+      raise
     end
 
     # Lets another request use the GPU, and goes on in the slot that this one
@@ -347,13 +349,39 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       end
     end
 
+    # Preserve complete verification groups and the padded 9–15 row pass.
+    def fused_tail(ids, pos, boundary)
+      return 0 if @share_drafter || pos >= boundary
+      return 0 unless @target.tail_supported?
+      return 0 if boundary - pos >= MuseVerifier::TAIL_BATCH
+      return 0 if @system_end && pos < @system_end
+      return 0 if pos / SPACING != boundary / SPACING
+      tail = (boundary - pos) % @target.widest
+      return 0 unless tail.between?(1, 7)
+      from = boundary - tail
+      return 0 if @images && ids[from..boundary].any?(&:negative?)
+      tail
+    end
+
     def decode(ids, boundary, limit, sampling, seed, timings, slot: 0, &emit)
       @slots&.use(slot)
       restore_text(timings)
       restore_drafter(boundary, timings) if @share_drafter
       rng = Random.new(seed)
-      token = sampling.sample(@target.step(ids.last), rng)
-      @drafter&.inject(boundary, 0, 1, defer: true)
+      tail_ids = ids[boundary..]
+      row = tail_ids.size == 1 ? @target.step(ids.last) : @target.step_tail(tail_ids)
+      token = sampling.sample(row, rng)
+      # The target rings have slack for speculative rows. The last row is
+      # outside the restored prefix and will be overwritten on the next step.
+      # Snapshot the drafter before injecting that row, just as prefill does.
+      prefix = tail_ids.size - 1
+      if prefix.positive?
+        advance_prefill(timings, prefix)
+        @drafter&.inject(boundary, 0, prefix)
+        checkpoint(ids.size - 1)
+      end
+      @drafter&.inject(ids.size - 1, prefix, 1, defer: true)
+      take_turns if prefix.positive?
       timings&.finish_prompt
       if @drafter
         _, _, drafted, accepted, = MuseDFlash.decode(@target, @drafter, @vocab, token, limit, @capacity, @target.widest, sampling, rng,
