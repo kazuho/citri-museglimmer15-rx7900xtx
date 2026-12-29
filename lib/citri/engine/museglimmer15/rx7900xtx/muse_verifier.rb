@@ -523,7 +523,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       end
       if head && @candidates.positive?
         g, _, a = @active.last
-        history = g.write_penalties(a, @sampling, @history, ids)
+        history = g.write_penalties(a, @sampling, @history, ids, parents)
         @history = history unless @pending
       end
       # Prompt batches take long enough to wait for asleep.

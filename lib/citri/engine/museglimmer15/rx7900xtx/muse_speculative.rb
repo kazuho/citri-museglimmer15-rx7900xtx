@@ -158,6 +158,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         emitted += 1
         emitted < limit
       end
+      # A tree changes both rejection sampling and the GPU verification
+      # schedule. Even greedy decoding can diverge. Require explicit opt-in.
+      serial = sampling.penalties? && ENV['CITRI_PENALTY_TREE'] != '1'
       pace = DFlash2::Pace.new
       live = emit.call(anchor)
       while live
@@ -166,8 +169,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         t = clock.call
         fits = [width, 8].find { |w| w <= width && pos+w <= capacity }
         proposals, ids, parents = [], [], nil
-        if fits && sampling.penalties?
-          # Penalties count the tokens before each row, for a chain of rows.
+        if fits && serial
           proposals = DFlash2.propose(d, pos, anchor, fits, sampling, draft_rng, min_survival)
           ids = proposals.map(&:first)
         elsif fits

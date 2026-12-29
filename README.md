@@ -45,6 +45,11 @@ The main options are:
 
 `citri --engine MuseGlimmer15/RX7900XTX --help` lists all options.
 
+Set `CITRI_PENALTY_TREE=1` to try DFlash2 tree verification on requests with
+presence or repetition penalties. Penalized requests keep serial speculation
+by default. Enabling the tree can change generated tokens with the same seed,
+including at temperature zero.
+
 ## Building Manually
 
 Build from a checkout with the tools above and Rake, using the `citri` gem for the command and the chat UI:

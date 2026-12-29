@@ -60,23 +60,27 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       mark_independent_projections
     end
 
-    # The penalties and, for each row, the recent tokens they apply to: none
+    # The penalties and, for each row, the recent tokens they apply to: those
+    # of its parent in a tree (or the row before it), and its own token. None
     # without a history. The head serves every request, so they are inputs.
-    def write_penalties(arena, sampling, history, ids)
+    def write_penalties(arena, sampling, history, ids, parents = nil)
       penalties = [sampling&.presence_penalty || 0.0, sampling&.repetition_penalty || 1.0].pack('e2')
       unless history
         row = "\xff".b*(4*Sampling::HISTORY) + penalties
         arena[@penalty_input*4, row.bytesize*ids.size] = row*ids.size
         return
       end
-      rows = ids.map do |id|
-        history = (history + [id]).last(Sampling::HISTORY)
-        unique = history.uniq
+      histories = []
+      rows = ids.each_with_index.map do |id, i|
+        before = i.zero? ? history : histories[parents ? parents[i] : i-1]
+        row_history = (before + [id]).last(Sampling::HISTORY)
+        histories << row_history
+        unique = row_history.uniq
         unique.fill(0xffffffff, unique.size...Sampling::HISTORY).pack('L<*') + penalties
       end
       data = rows.join
       arena[@penalty_input*4,data.bytesize] = data
-      history
+      histories.last
     end
 
     private

@@ -139,4 +139,95 @@ class DFlash2Test < Minitest::Test
     fast.add(1e9, 1e8)
     assert_equal [7, 0], tree([0.99]*15, pace: fast).values_at(0, 2).then { |a, b| [a.size, b] }
   end
+
+  def test_write_penalties_tracks_each_tree_branch_and_linear_chains
+    require_relative '../lib/citri/engine/museglimmer15/rx7900xtx/muse_glimmer'
+    graph = M::MuseGlimmer.allocate
+    graph.instance_variable_set(:@penalty_input, 0)
+    sampling = M::Sampling.new(temperature: 0.0, presence_penalty: 0.25, repetition_penalty: 1.1)
+    row_words = M::Sampling::HISTORY + 2
+    write = lambda do |history, ids, parents|
+      captured = nil
+      arena = Object.new
+      arena.define_singleton_method(:[]=) { |_at, _size, data| captured = data }
+      returned = graph.write_penalties(arena, sampling, history, ids, parents)
+      rows = captured.bytesize.fdiv(row_words * 4).to_i.times.map do |i|
+        slice = captured.byteslice(i * row_words * 4, row_words * 4)
+        [slice.byteslice(0, M::Sampling::HISTORY * 4).unpack('L<*'), slice.byteslice(M::Sampling::HISTORY * 4, 8).unpack('e2')]
+      end
+      [rows, returned]
+    end
+
+    history = (100...164).to_a
+    ids = [1, 2, 3, 4, 5, 2, 7, 1]
+    parents = [nil, 0, 1, 2, 1, 0, 5, 4]
+    paths = []
+    ids.each_with_index { |id, i| paths << ((i.zero? ? [] : paths[parents[i]]) + [id]) }
+
+    tree_rows, = write.call(history, ids, parents)
+    linear_rows, linear_last = write.call(history, ids, nil)
+    assert_equal (history + ids).last(M::Sampling::HISTORY), linear_last
+    paths.each_with_index do |path, i|
+      expected_rows, = write.call(history, path, nil)
+      assert_equal expected_rows.last, tree_rows[i], "row #{i} must match its exact branch history"
+    end
+    refute_equal linear_rows, tree_rows
+
+    # Without history, every row gets 0xffffffff sentinels and the configured penalties.
+    empty_rows, ret = write.call(nil, ids.first(3), [nil, 0, 0])
+    assert_nil ret
+    assert_equal 3, empty_rows.size
+    assert_equal [0xffffffff] * M::Sampling::HISTORY, empty_rows.first.first
+    assert_in_delta 0.25, empty_rows.first.last[0], 1e-6
+    assert_in_delta 1.1, empty_rows.first.last[1], 1e-6
+  end
+
+  def test_penalty_tree_requires_explicit_opt_in
+    old = ENV['CITRI_PENALTY_TREE']
+    begin
+      [nil, '0', '1'].each do |flag|
+        ENV['CITRI_PENALTY_TREE'] = flag
+        [0.0, 0.7].each do |temperature|
+          parents = penalty_rounds(temperature)
+          refute_empty parents
+          if flag == '1'
+            assert parents.all? { |p| p.is_a?(Array) && p.first.nil? }
+          else
+            assert parents.all?(&:nil?)
+          end
+        end
+      end
+    ensure
+      ENV['CITRI_PENALTY_TREE'] = old
+    end
+  end
+
+  private
+
+  def penalty_rounds(temperature)
+    require_relative '../lib/citri/engine/museglimmer15/rx7900xtx/muse_speculative'
+    seen_parents = []
+    tokens = [10, 11]
+    v = Object.new
+    v.define_singleton_method(:position) { tokens.size }
+    v.define_singleton_method(:verify) do |ids, parents: nil|
+      @last = ids
+      seen_parents << parents
+      ids.map { ([100, 10.0] + [1, 0.0]*19).pack('L<e'*20) }
+    end
+    v.define_singleton_method(:commit) { |rows| tokens.concat(@last.values_at(*rows)) }
+    d = Drafter.new([0.4] + [0.8]*14)
+    d.define_singleton_method(:inject) { |*| }
+    out = []
+    old_eog = M::Vocab.method(:eog?)
+    M::Vocab.define_singleton_method(:eog?) { |*, _| false }
+    begin
+      sampling = M::Sampling.new(temperature: temperature, presence_penalty: 0.2, repetition_penalty: 1.1)
+      M::MuseDFlash.decode(v, d, nil, 12, 6, 10_000, 16, sampling, Random.new(1), Random.new(2), M::DFlash2::MIN_SURVIVAL) { |id| out << id }
+    ensure
+      M::Vocab.define_singleton_method(:eog?, old_eog)
+    end
+    assert_equal 6, out.size
+    seen_parents
+  end
 end
