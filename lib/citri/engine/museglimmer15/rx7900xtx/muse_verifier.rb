@@ -121,7 +121,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       super
     end
 
-    def write_attention_cache(vec, blocks, ring, value: false)
+    def allocate_attention_cache(blocks, ring, value: false)
       super.tap do |cache|
         (@row_caches ||= []) << (ring.zero? ? [cache, blocks*5, 0, 1] : [cache, blocks*32, ring, value ? 3 : 2])
       end

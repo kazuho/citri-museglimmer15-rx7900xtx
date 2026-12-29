@@ -196,7 +196,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # Op 10 reads the residual, the weighted branch and the branch's RMS
     # factor; the head ops read and write their own rows.
     HEAD_FIELDS = { 10 => [1,2,3,4], 11 => [1,2,3,6], 23 => [1], 24 => [1,2,4,6], 26 => [1,2,3,4,6], 27 => [1,2,3,5,6], 34 => [1,2,3,5,6], 30 => [1,2], 31 => [1,2,3,5], 33 => [1,2,3,5,6,10],
-                    28 => [1,3], 29 => [1,3], 32 => [1,2], 42 => [1,2] }.freeze
+                    28 => [1,3], 29 => [1,3], 32 => [1,2], 35 => [1,6,7], 42 => [1,2] }.freeze
     def token_fields(op) = HEAD_FIELDS.fetch(op) { super }
 
     # Attention advances q, the partials and the position.
@@ -420,9 +420,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       end
       before = @prompt_dispatches.size
       super
-      # Ops decode runs without a barrier after them (the V cache write and
-      # the query rotation, whose outputs the next ops do not read) run so in
-      # prompt schedules too.
+      # Preserve the decode schedule's unjoined ops in prompt schedules when
+      # an op maps to a single prompt dispatch.
       @prompt_dispatches.last[4] = true if @unjoined_ops&.key?(args.object_id) && @prompt_dispatches.size == before+1
     end
 
@@ -725,14 +724,29 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # that unwritten slots weigh nothing. Full caches hold 4-bit asymmetric
     # groups of 32 channels, five words each (op 29), at every position for
     # prompt-cache transfers.
-    def write_attention_cache(vec, blocks, ring, value: false)
+    def allocate_attention_cache(blocks, ring, value: false)
       if ring.zero?
         cache = reserve_session(@capacity * blocks * 5)
         @kv_layout << [cache, blocks * 5, 1]
+        cache
+      else
+        session_state(ring_words(blocks*32, ring))
+      end
+    end
+
+    def write_attention_cache(vec, blocks, ring, value: false)
+      cache = allocate_attention_cache(blocks, ring, value: value)
+      if ring.zero?
         record(0, (blocks + 1) / 2, 29, vec, cache, @position, blocks)
       else
-        cache = ring_cache(vec, blocks*32, ring, @position, value)
+        ring_cache(vec, blocks*32, ring, @position, value, cache)
       end
+      cache
+    end
+
+    def rotate_attention_cache(vec, norm_weight, kvheads, dim, rot, rope_pos, cache_pos, freq, neox, ring, cache = nil)
+      cache ||= allocate_attention_cache(kvheads * dim / 32, ring)
+      record(0, kvheads, 35, vec, norm_weight, cache, dim, rot, rope_pos, cache_pos, @eps, bits(freq), neox, ring, kvheads)
       cache
     end
 
@@ -805,16 +819,14 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       rot = sliding ? meta('rope.dimension_count') : 0
       freq = sliding ? meta('rope.freq_base_swa') : meta('rope.freq_base')
       blocks = kvheads * dim / 32
-      # Only the K cache write depends on another of these four ops.
+      # V cache write, K norm+RoPE+cache write and Q norm+RoPE are independent.
+      # Launch the smaller KV ops before the wider Q rotation so they overlap.
       vc = write_attention_cache(v, blocks, ring, value: true)
       @dispatches.last[3] = true
-      qrot, krot = [[q, heads, 'q'], [k, kvheads, 'k']].map do |vec, n, name|
-        y = alloc(dim * n)
-        record(0, n, 5, vec, weight("attn_#{name}_norm.weight").first, y, dim, dim, rot, rope_position, @eps, bits(freq))
-        y
-      end
-      @dispatches[-2][3] = true
-      kc = write_attention_cache(krot, blocks, ring)
+      kc = rotate_attention_cache(k, weight('attn_k_norm.weight').first, kvheads, dim, rot, rope_position, @position, freq, 0, ring)
+      @dispatches.last[3] = true
+      qrot = alloc(dim * heads)
+      record(0, heads, 5, q, weight('attn_q_norm.weight').first, qrot, dim, dim, rot, rope_position, @eps, bits(freq))
       # Longer caches give each workgroup more 32-position chunks, which keeps
       # the merge short while about 96 tiles per group of eight query heads
       # stay busy.

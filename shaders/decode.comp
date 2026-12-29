@@ -572,6 +572,48 @@ void cache_q4() {
     if(lane%32==0) w[base]=packHalf2x16(vec2(scale,offset));
     if(lane%8==0) w[base+1+(lane%32)/8]=nibble;
 }
+// 35: Fused per-head RMS norm, RoPE and K cache write (BF16 ring or Q4 full).
+// a input K, b k_norm weight, c cache, d dim, e rot, f rope position word,
+// g cache position word, h eps bits, i freq_base bits, j neox (0 NORM, 1 NEOX),
+// k ring length (0 Q4 full, >0 BF16 ring), l kvheads.
+void rope_norm_cache() {
+#ifdef PROMPT
+    if(token>0 && w[p.g]==w[p.g-1]) return;
+#endif
+    uint dim=p.d, base=p.a+row*dim, rot=p.e;
+    float ss=0;
+    for(uint t=lane;t<dim;t+=64) { float x=readf(base+t); ss+=x*x; }
+    float inv=inversesqrt(sum64(ss)/float(dim)+uintBitsToFloat(p.h));
+    bool neox=p.j!=0;
+    uint slot=p.k==0 ? w[p.g] : w[p.g]%p.k;
+    for(uint t=lane;t<dim;t+=64) {
+        float x=readf(base+t)*readf(p.b+t)*inv;
+        if(t<rot) {
+            uint pair=neox ? t%(rot/2) : t/2, other=neox ? (t<rot/2 ? t+rot/2 : t-rot/2) : t^1u;
+            bool first_of_pair=neox ? t<rot/2 : (t&1u)==0;
+            float theta=float(w[p.f])*pow(uintBitsToFloat(p.i),-2.0*float(pair)/float(rot));
+            float y=readf(base+other)*readf(p.b+other)*inv;
+            x=x*cos(theta)+(first_of_pair ? -y : y)*sin(theta);
+        }
+        if(p.k!=0) {
+            uint bits=floatBitsToUint(x);
+            float qx=clamp(uintBitsToFloat((bits+0x7fffu+((bits>>16)&1u))&0xffff0000u),-65504.0,65504.0);
+            halves[2*p.c+slot*(p.l*dim)+row*dim+t]=float16_t(qx);
+        } else {
+            float low=-subgroupClusteredMax(-x,32), high=subgroupClusteredMax(x,32);
+            float span=high-low>0.0 ? high-low : abs(high);
+            float scale=half_rtne(max(span/15.0,1.0/16777216.0));
+            float offset=half_rtne(low/scale);
+            uint code=uint(clamp(roundEven(x/scale-offset),0.0,15.0));
+            uint nibble=code<<(4*(lane%8));
+            nibble|=subgroupShuffleXor(nibble,1); nibble|=subgroupShuffleXor(nibble,2); nibble|=subgroupShuffleXor(nibble,4);
+            uint group=(row*dim+t)/32;
+            uint dst=p.c+(slot*(p.l*(dim/32))+group)*5;
+            if(lane%32==0) w[dst]=packHalf2x16(vec2(scale,offset));
+            if(lane%8==0) w[dst+1+(lane%32)/8]=nibble;
+        }
+    }
+}
 // Each recent token occurs in exactly one lane. Apply the penalties before
 // the top-k reduction.
 // The recent tokens, then the presence and the repetition penalty.
@@ -619,6 +661,7 @@ void execute_token() {
     case 31: merge_head(); break;
     case 33: quantize_token_reduced(); break;
     case 34: quantize_peak(); break;
+    case 35: rope_norm_cache(); break;
     case 28: cache_bf16(); break;
     case 29: cache_q4(); break;
     case 32: top_candidates(); break;

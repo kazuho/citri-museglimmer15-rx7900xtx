@@ -196,23 +196,20 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     # Writes each [layer, K, V] to its ring, kept as the target's
     # sliding-window layers keep theirs, and returns the rotated queries q of
-    # the current layer (nil without). Only a K write depends on another of
-    # these ops, its rotation: the others run without barriers between them.
+    # the current layer (nil without). All writes and rotations are independent
+    # and run without barriers between them.
     def write_kv(entries, position, q = nil)
       from = @dispatches.size
-      rotated = entries.map do |layer, k, v|
+      kvheads = meta('attention.head_count_kv')
+      dim = meta('attention.key_length')
+      freq = meta('rope.freq_base')
+      entries.each do |layer, k, v|
         @layer = layer
-        _, vc, blocks, ring = caches(layer)
+        kc, vc, blocks, ring = caches(layer)
         ring_cache(v, blocks*32, ring, position, true, vc)
-        rotate(k, 'attn_k_norm', meta('attention.head_count_kv'), position)
+        rotate_attention_cache(k, weight('attn_k_norm.weight').first, kvheads, dim, dim, position, position, freq, 1, ring, kc)
       end
       queries = q && rotate(q, 'attn_q_norm', meta('attention.head_count'), position)
-      unjoin(from)
-      from = @dispatches.size
-      entries.zip(rotated) do |(layer, _, _), k|
-        kc, _, blocks, ring = caches(layer)
-        ring_cache(k, blocks*32, ring, position, false, kc)
-      end
       unjoin(from)
       queries
     end
