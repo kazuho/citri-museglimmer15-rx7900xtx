@@ -1,0 +1,19 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+// Pack rotated FP32 queries [token][head][128] into FP16 [head][padded_batch][64]
+// (clamping tail rows past `batch` to `batch-1`) so muse_prompt_attention_full64
+// can stream 16-token tiles per head directly from L0/L1 cache without staging Q in LDS.
+layout(local_size_x=64) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params { uint q,q16,heads,batch,padded_batch; } p;
+
+void main() {
+    uint h=gl_WorkGroupID.x, t0=gl_WorkGroupID.y*16, tid=gl_LocalInvocationID.x;
+    uint dst_base=p.q16+(h*p.padded_batch+t0)*64+tid;
+    [[unroll]] for(uint r=0;r<16;r++) {
+        uint tok=min(t0+r,p.batch-1);
+        uint src=p.q+(tok*p.heads+h)*128+2*tid;
+        w[dst_base+r*64]=packFloat2x16(f16vec2(uintBitsToFloat(w[src]),uintBitsToFloat(w[src+1])));
+    }
+}

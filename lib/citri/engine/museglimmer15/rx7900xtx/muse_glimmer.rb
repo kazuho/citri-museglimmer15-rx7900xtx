@@ -182,7 +182,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @words = (@words + 15) & ~15 unless @owner || @weights.key?(@layer ? "blk.#{@layer}.#{name}" : name)
       super
     end
-    WAVE32 = (%w[tile_matvec qwen4_backbone_wmma muse_matrix_int8 muse_matrix_swiglu muse_matrix_f16 muse_matrix_f16_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 muse_prompt_attention muse_prompt_attention4 muse_prompt_attention_full muse_prompt_attention_full_short] + [1, 2, 4, 8].flat_map { |t| %w[muse_verify_rows muse_verify_rows_swiglu muse_rows muse_rows_swiglu].map { |name| "#{name}#{t}" } }).freeze
+    WAVE32 = (%w[tile_matvec qwen4_backbone_wmma muse_matrix_int8 muse_matrix_swiglu muse_matrix_f16 muse_matrix_f16_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 muse_prompt_attention muse_prompt_attention4 muse_prompt_attention_full muse_prompt_attention_full64 muse_prompt_attention_full_short] + [1, 2, 4, 8].flat_map { |t| %w[muse_verify_rows muse_verify_rows_swiglu muse_rows muse_rows_swiglu].map { |name| "#{name}#{t}" } }).freeze
     def variant_loader(shader) = WAVE32.include?(shader) ? :add_wave32_variant : super
     # Matrix prompt attention stages each K/V chunk for this many query heads.
     def prompt_attention_waves = 8
@@ -441,6 +441,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # are slower for short prompts late in a session, six is no faster.
     FULL_SPLITS = 3
     def matrix_prompt_attention? = (@batch % 16).zero? || @batch < 16
+    def full64_attention?(args) = matrix_prompt_attention? && args[10].zero? && @batch > 16 && (args[7] % 16).zero?
     def written_splits?(args) = args[10].zero? && @batch > 16 && matrix_prompt_attention?
     def prompt_split(args)
       positions = args[10].zero? ? @capacity : args[10]
@@ -471,6 +472,12 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       @gate_up_rows ||= {}
       @swiglu_stats ||= {}
       @verify_peaks = {}
+      @q16 ||= nil
+      if @dispatches.any? { |k, _, a| k == 1 && full64_attention?(a) }
+        padded = (@batch + 15) & ~15
+        need = padded * meta('attention.head_count') * (meta('attention.key_length') / 2)
+        @q16 = [reserve(need), need] if !@q16 || need > @q16.last
+      end
       # Attention partials outlive this schedule's preparation: schedules
       # with the same stride and slot count (the verification widths, all
       # at sixteen slots) share them, and narrower prompt tails reuse the
@@ -519,8 +526,17 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         q, k, v, _, pos, _, kvheads, repeat, _, _, ring, window = args
         heads_total = kvheads * repeat
         split = prompt_split(args)
-        # Over a full cache, prompt batches and short ones have their own.
+        # Over a full cache with 16:1 GQA on prompt batches, use symmetric KEYS=64
+        # 16-head-per-WG attention reading pre-packed FP16 queries.
+        use_full64 = full64_attention?(args)
+        q16_buf = use_full64 ? @q16.first : nil
+        if use_full64
+          padded = (@batch + 15) & ~15
+          pack_params = [q, q16_buf, heads_total, @batch, padded].fill(0, 5...16).pack('L16')
+          @prompt_dispatches << [prompt_kernel('muse_pack_q16'), pack_params, heads_total, padded / 16]
+        end
         kernel = if !ring.zero? then prompt_attention_kernel
+                 elsif use_full64 then 'muse_prompt_attention_full64'
                  elsif @batch <= 16 then 'muse_prompt_attention_full_short'
                  else 'muse_prompt_attention_full'
                  end
@@ -535,9 +551,12 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         end
         (0...@batch).step(slots) do |first|
           count = [slots, @batch-first].min
-          params = [q, k, v, partial, pos, heads_total, kvheads, tiles, split, ring, window, first, @batch, noncausal? ? 1 : 0, *branch_words]
-          # Up to eight tokens, a wave covers two query heads.
-          head_groups = heads_total/prompt_attention_waves/(@batch <= 8 ? 2 : 1)
+          q_arg = use_full64 ? q16_buf : q
+          params = [q_arg, k, v, partial, pos, heads_total, kvheads, tiles, split, ring, window, first, @batch, noncausal? ? 1 : 0, *branch_words]
+          # Up to eight tokens, a wave covers two query heads; full64 covers 16 heads/WG.
+          head_groups = if use_full64 then heads_total / 16
+                        else heads_total/prompt_attention_waves/(@batch <= 8 ? 2 : 1)
+                        end
           @prompt_dispatches << [kernel, params.fill(0, params.size...16).pack('L16'), [tiles, head_groups], (count+15)/16]
           # Op 31 merges a head's few splits in one workgroup. Short batches
           # (verification, the drafter) split 16 ways and keep op 13.

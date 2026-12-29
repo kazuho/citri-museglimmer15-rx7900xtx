@@ -1,0 +1,206 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+// Symmetric 2xQ full-cache prompt attention with KEYS=64 and pre-packed FP16 Q:
+// - 8 wave32s (256 threads) cover 16 query heads = 1 entire K/V head per workgroup
+//   (2 heads per wave, 16 tokens per tile), avoiding the scoring/summing role
+//   imbalance and LDS weight round-trip of ROLES.
+// - Stages 64 keys and values per barrier pair and updates online softmax in
+//   two 32-key steps to preserve the existing accumulation order and rounding.
+#define WAVES 8
+#define KEYS 64
+layout(local_size_x=32*WAVES) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(binding=0,std430) buffer FloatArena { float values[]; };
+// q: FP16 packed queries [head][padded_batch][64].
+// Other push constants match muse_prompt_attention.comp.
+layout(push_constant) uniform Params { uint q,k,v,partial,pos,heads,kvheads,splits,split,ring,window,first,batch,noncausal,rope,seen; } p;
+
+#define DIM 128
+#define MAT(T,U) coopmat<T,gl_ScopeSubgroup,16,16,U>
+// Keep strides multiples of 4 words (16 bytes) as required by Vulkan coopmat.
+#define KEY_STRIDE ((DIM+8)/2)
+#define VALUE_STRIDE ((KEYS+8)/2)
+#define K_WORDS (KEYS*KEY_STRIDE)
+#define V_WORDS (DIM*VALUE_STRIDE)
+#define VALUES K_WORDS
+shared uint staged[K_WORDS+V_WORDS];
+
+uint last, last_slot, split_end;
+bool visible(uint slot,uint pos) {
+    if(slot>=split_end) return false;
+    return slot<=pos || p.noncausal!=0;
+}
+
+void fetch_k(uint slot0,uint kvhead,out uint kr[5]) {
+    uint b=gl_LocalInvocationIndex; // 0..255 (64 keys x 4 groups)
+    uint key=b/4, part=b%4;
+    uint at=p.k+((min(slot0+key,last_slot)*p.kvheads+kvhead)*(DIM/32)+part)*5;
+    [[unroll]] for(uint j=0;j<5;j++) kr[j]=w[at+j];
+}
+void fetch_v(uint slot0,uint kvhead,out uint vr[5]) {
+    uint b=gl_LocalInvocationIndex; // 0..255 (64 keys x 4 groups)
+    uint key=2*(b/8)+b%2, part=(b/2)%4;
+    uint at=p.v+((min(slot0+key,last_slot)*p.kvheads+kvhead)*(DIM/32)+part)*5;
+    [[unroll]] for(uint j=0;j<5;j++) vr[j]=w[at+j];
+}
+void stage_k(uint kr[5]) {
+    uint b=gl_LocalInvocationIndex;
+    vec2 factors=unpackHalf2x16(kr[0]);
+    uint at=(b/4)*KEY_STRIDE+(b%4)*16;
+    [[unroll]] for(uint g=0;g<4;g++) {
+        uint even=kr[1+g]&0x0f0f0f0fu, odd=(kr[1+g]>>4)&0x0f0f0f0fu;
+        [[unroll]] for(uint j=0;j<4;j++)
+            staged[at+4*g+j]=packFloat2x16(f16vec2((float((even>>(8*j))&255u)+factors.y)*factors.x,(float((odd>>(8*j))&255u)+factors.y)*factors.x));
+    }
+}
+void stage_v(uint vr[5]) {
+    uint b=gl_LocalInvocationIndex;
+    vec2 factors=unpackHalf2x16(vr[0]);
+    uint second=b%2, at=VALUES+(((b/2)%4)*32+16*second)*VALUE_STRIDE+b/8;
+    [[unroll]] for(uint gp=0;gp<2;gp++) {
+        uint el=vr[1+gp]&0x0f0f0f0fu, ol=(vr[1+gp]>>4)&0x0f0f0f0fu;
+        uint eh=vr[3+gp]&0x0f0f0f0fu, oh=(vr[3+gp]>>4)&0x0f0f0f0fu;
+        [[unroll]] for(uint j=0;j<4;j++) {
+            uint low=packFloat2x16(f16vec2((float((el>>(8*j))&255u)+factors.y)*factors.x,(float((ol>>(8*j))&255u)+factors.y)*factors.x));
+            uint high=packFloat2x16(f16vec2((float((eh>>(8*j))&255u)+factors.y)*factors.x,(float((oh>>(8*j))&255u)+factors.y)*factors.x));
+            uint own=second==0 ? low : high, other=subgroupShuffleXor(second==0 ? high : low,1);
+            uint a=second==0 ? own : other, c=second==0 ? other : own;
+            uint jj=4*gp+j;
+            staged[at+2*jj*VALUE_STRIDE]=(a&0xffffu)|(c<<16);
+            staged[at+(2*jj+1)*VALUE_STRIDE]=(a>>16)|(c&0xffff0000u);
+        }
+    }
+}
+
+void main() {
+    uint lane=gl_SubgroupInvocationID, wave=gl_SubgroupID;
+    uint column=lane%16, half_row=lane/16;
+    uint split=gl_WorkGroupID.x, token0=p.first+gl_WorkGroupID.y*16;
+    uint head_base=gl_WorkGroupID.z*(2*WAVES), kvhead=head_base/(p.heads/p.kvheads);
+
+    last=w[p.pos+p.batch-1];
+    last_slot=last;
+    uint top=0, bottom=0xffffffffu;
+    for(uint r=0;r<16;r++) { uint at=w[p.pos+min(token0+r,p.batch-1)]; top=max(top,at); bottom=min(bottom,at); }
+    // Match decode.comp op 31 dynamic split rounding (multiples of 32);
+    // visible() clamps at split_end so a trailing 32-key half-chunk is masked cleanly.
+    uint size=p.split!=0 ? p.split : ((last_slot+p.splits)/p.splits+31)/32*32;
+    uint begin=split*size, end=min(begin+size,last_slot+1);
+    if(p.noncausal==0) end=min(end,top+1);
+    if(begin>=end) return;
+    split_end=end;
+
+    for(uint i=gl_LocalInvocationIndex;i<128;i+=32*WAVES)
+        staged[i]=packFloat2x16(f16vec2(float16_t(2*i),float16_t(2*i+1)));
+    barrier();
+    bool expected;
+    {
+        MAT(float16_t,gl_MatrixUseAccumulator) index;
+        MAT(float16_t,gl_MatrixUseB) bindex;
+        coopMatLoad(index,staged,0,8,gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(bindex,staged,0,8,gl_CooperativeMatrixLayoutRowMajor);
+        bool ok=index.length()==8 && bindex.length()==16;
+        for(uint i=0;i<8 && ok;i++) ok=uint(index[i])==(2*i+lane/16)*16+lane%16;
+        for(uint e=0;e<16 && ok;e++) ok=uint(bindex[e])==e*16+lane%16;
+        expected=subgroupAll(ok);
+    }
+    barrier();
+
+    uint token_pos=w[p.pos+min(token0+column,p.batch-1)];
+    float scale=inversesqrt(float(DIM));
+    float mx[2]={-1.0/0.0,-1.0/0.0}, sum[2]={0.0,0.0};
+    MAT(float,gl_MatrixUseAccumulator) acc[2][8];
+    [[unroll]] for(uint n=0;n<2;n++) [[unroll]] for(uint d=0;d<8;d++) acc[n][d]=MAT(float,gl_MatrixUseAccumulator)(0.0);
+
+    uint padded_batch=(p.batch+15u)&~15u;
+    uint q_head0=p.q+((head_base+2*wave)*padded_batch+token0)*(DIM/2);
+    uint q_head1=p.q+((head_base+2*wave+1)*padded_batch+token0)*(DIM/2);
+
+    uint kr[5], vr[5];
+    fetch_k(begin,kvhead,kr);
+    fetch_v(begin,kvhead,vr);
+    for(uint chunk=begin;chunk<end;chunk+=KEYS) {
+        barrier();
+        stage_k(kr);
+        fetch_k(chunk+KEYS,kvhead,kr);
+        stage_v(vr);
+        fetch_v(chunk+KEYS,kvhead,vr);
+        barrier();
+
+        MAT(float,gl_MatrixUseAccumulator) s[8];
+        [[unroll]] for(uint i=0;i<8;i++) s[i]=MAT(float,gl_MatrixUseAccumulator)(0.0);
+        [[unroll]] for(uint d=0;d<8;d++) {
+            MAT(float16_t,gl_MatrixUseB) q0, q1;
+            coopMatLoad(q0,w,q_head0+8*d,DIM/2,gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(q1,w,q_head1+8*d,DIM/2,gl_CooperativeMatrixLayoutColumnMajor);
+            [[unroll]] for(uint t=0;t<4;t++) {
+                MAT(float16_t,gl_MatrixUseA) a;
+                coopMatLoad(a,staged,16*t*KEY_STRIDE+8*d,KEY_STRIDE,gl_CooperativeMatrixLayoutRowMajor);
+                s[t]=coopMatMulAdd(a,q0,s[t]);
+                s[4+t]=coopMatMulAdd(a,q1,s[4+t]);
+            }
+        }
+
+        [[unroll]] for(uint half_k=0;half_k<2;half_k++) {
+            uint kbase=chunk+32*half_k;
+            if(kbase>=end) break;
+            bool whole=kbase+31<split_end && p.noncausal==0 && kbase+31<=bottom;
+            MAT(float16_t,gl_MatrixUseB) pt[4];
+            [[unroll]] for(uint n=0;n<2;n++) {
+                float local=-1.0/0.0;
+                [[unroll]] for(uint th=0;th<2;th++) {
+                    uint t=2*half_k+th;
+                    [[unroll]] for(uint i=0;i<8;i++) {
+                        float x=(whole || visible(chunk+16*t+2*i+half_row,token_pos)) ? s[4*n+t][i]*scale : -1.0/0.0;
+                        s[4*n+t][i]=x;
+                        local=max(local,x);
+                    }
+                }
+                float next=max(mx[n],max(local,subgroupShuffleXor(local,16)));
+                float factor=mx[n]==-1.0/0.0 ? 0.0 : exp(mx[n]-next);
+                float total=0, top_score=next==-1.0/0.0 ? 0.0 : next;
+                [[unroll]] for(uint th=0;th<2;th++) {
+                    uint t=2*half_k+th;
+                    [[unroll]] for(uint i=0;i<8;i++) {
+                        float f=exp(s[4*n+t][i]-top_score);
+                        total+=f;
+                        float other=subgroupShuffleXor(f,16);
+                        f16vec2 two=unpackFloat2x16(packFloat2x16(f16vec2(half_row==0 ? f : other,half_row==0 ? other : f)));
+                        pt[2*n+th][2*i]=two.x;
+                        pt[2*n+th][2*i+1]=two.y;
+                    }
+                }
+                sum[n]=sum[n]*factor+total+subgroupShuffleXor(total,16);
+                mx[n]=next;
+                if(!subgroupAll(factor==1.0)) [[unroll]] for(uint d=0;d<8;d++) acc[n][d]=acc[n][d]*factor;
+            }
+            [[unroll]] for(uint th=0;th<2;th++) {
+                uint t=2*half_k+th;
+                [[unroll]] for(uint d=0;d<8;d++) {
+                    MAT(float16_t,gl_MatrixUseA) a;
+                    coopMatLoad(a,staged,VALUES+16*d*VALUE_STRIDE+8*t,VALUE_STRIDE,gl_CooperativeMatrixLayoutRowMajor);
+                    [[unroll]] for(uint n=0;n<2;n++) acc[n][d]=coopMatMulAdd(a,pt[2*n+th],acc[n][d]);
+                }
+            }
+        }
+    }
+
+    uint stride=p.heads*p.splits*(DIM+2), row=p.partial+(token0+column-p.first)*stride;
+    float poison=expected ? 0.0 : uintBitsToFloat(0x7fc00000u);
+    [[unroll]] for(uint n=0;n<2;n++) {
+        uint head=head_base+2*wave+n, dst=row+(head*p.splits+split)*(DIM+2);
+        [[unroll]] for(uint d=0;d<8;d++) [[unroll]] for(uint i=0;i<8;i++)
+            values[dst+16*d+2*i+half_row]=acc[n][d][i]+poison;
+        if(half_row==0) {
+            values[dst+DIM]=mx[n]+poison;
+            values[dst+DIM+1]=sum[n]+poison;
+        }
+    }
+}
