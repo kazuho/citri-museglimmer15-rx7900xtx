@@ -55,6 +55,24 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       read(number(10))
     end
 
+    # Read the lengths of tokenizer strings in batches. Refill at the next
+    # length even if the previous buffer held part of it.
+    def skip_strings(count)
+      pos = base = @io.pos
+      size = @io.size
+      buffer = ''.b
+      count.times do
+        if pos + 8 > base + buffer.bytesize
+          base = pos
+          buffer = @io.pread(64 * 1024, base)
+          raise EOFError if buffer.bytesize < 8
+        end
+        pos += 8 + buffer.unpack1('Q<', offset: pos - base)
+        raise EOFError if pos > size
+      end
+      @io.seek(pos)
+    end
+
     def value(type, keep_array: false)
       return string if type == 8
       return number(type) unless type == 9
@@ -63,10 +81,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       length = number(10)
       return read(length * SIZES.fetch(element)).unpack(FORMATS.fetch(element) + '*') if keep_array && element != 8
       if element == 8
-        length.times do
-          bytes = number(10)
-          @io.seek(bytes, IO::SEEK_CUR)
-        end
+        skip_strings(length)
       else
         @io.seek(length * SIZES.fetch(element), IO::SEEK_CUR)
       end
