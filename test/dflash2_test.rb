@@ -36,14 +36,14 @@ class DFlash2Test < Minitest::Test
     def initialize
       rng = Random.new(11)
       @target = Hash.new { |h, k| h[k] = Array.new(TOKENS) { |t| t < 4 ? 1.5*rng.rand : -30.0 } }
-      @lattice = 7.times.map do
+      @lattice = 15.times.map do
         (0...TOKENS).to_a.concat(Array.new(TOKENS*TOKENS) { |i| i%TOKENS < 4 ? 2*rng.rand : -30.0 }).pack('e*')
       end.join
       16.times { |a| 16.times { |b| @target[[a, b]] } }
     end
 
-    def lattice(*) = @lattice
-    def rest_lattice = raise('no long round')
+    def lattice(*) = @lattice.byteslice(0, 7*1088)
+    def rest_lattice = (@rests = @rests.to_i+1; @lattice.byteslice(7*1088..))
     def row(before) = (0...TOKENS).zip(@target[before.last(2)]).flatten.pack('L<e'*TOKENS)
 
     # The emitted tokens of one round from the anchor, at position 0.
@@ -60,7 +60,7 @@ class DFlash2Test < Minitest::Test
       path.map { |r| ids[r-1] }+[id]
     end
 
-    attr_reader :followed, :widths
+    attr_reader :followed, :widths, :rests
   end
 
   def test_trees_keep_the_distribution
@@ -91,6 +91,7 @@ class DFlash2Test < Minitest::Test
     end
     assert_operator toy.followed, :>, 1_000
     assert_equal [7, 15], toy.widths
+    assert_operator toy.rests, :>, 100 # some of them reach deeper
   end
 
   def tree(confidences, pace: M::DFlash2::Pace.new, width: 16)

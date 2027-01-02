@@ -32,10 +32,11 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # follow a token of the tree. A token's chance is the product along its
     # path, given the draws that the seed fixes (see src/race.c). Seven tokens
     # fill eight rows. Fifteen are taken if the tokens they are expected to add
-    # bring more than the extra time does at the pace so far; if the seven are
-    # one path, they may also reach into the block's other rows. Returns [ids,
-    # parents, the round's ms]; row 0 is the anchor, and parents[i] the row
-    # before row i.
+    # bring more than the extra time does at the pace so far. They may also
+    # reach into the block's other rows, if the seventh token's chance is high:
+    # the seven are then nearly always one path, to the last of the first rows.
+    # Returns [ids, parents, the round's ms]; row 0 is the anchor, and
+    # parents[i] the row before row i.
     #
     # The target's own draws are followed through the tree, so the tree has no
     # effect on the output's distribution.
@@ -49,8 +50,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       if room > 7
         extra = verify_ms(position,true)-verify_ms(position,false)
         branches = nodes.drop(7).sum(&:first)-extra*pace.per_ms
-        seven = nodes.first(7)
-        deeper = seven.size == 7 && seven.each_with_index.all? { |n,i| n[2] == i } ? seven.last.first*REST_TOKENS-(extra+REST_MS)*pace.per_ms : 0.0
+        deeper = nodes[6].first*REST_TOKENS-(extra+REST_MS)*pace.per_ms
         if deeper > 0 && deeper > branches
           nodes = Race.tree(raw+handle.rest_lattice,room,temperature,seed,position+1)
           ids, ms = 15, ms+extra+REST_MS
