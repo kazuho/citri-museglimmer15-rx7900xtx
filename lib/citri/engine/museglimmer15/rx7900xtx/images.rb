@@ -67,11 +67,14 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # Whether the encoder is open on the GPU.
     def gpu_open? = !!@gpu_handle
 
+    # The seconds since the encoder was last used.
+    def idle = @used ? Process.clock_gettime(Process::CLOCK_MONOTONIC) - @used : Float::INFINITY
+
     # Closes the encoder on the GPU (true if it was open).
     def close_gpu
       return false unless @gpu_handle
-      Vision.close(@gpu_handle)
-      @gpu_handle = nil
+      handle, @gpu_handle = @gpu_handle, nil
+      Vision.close(handle)
       true
     end
 
@@ -119,6 +122,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       todo.each do |image|
         bytes = request&.bytes&.[](image.index) or raise KeyError, 'the request did not send this image'
         embeddings, = Vision.encode(encoder, bytes)
+        @used = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         raise 'the encoder gave a different token count' unless embeddings.bytesize == image.count*@width*4
         request.embeddings[image.index] = embeddings
       end
