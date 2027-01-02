@@ -14,6 +14,54 @@ class NativeTest < Minitest::Test
     assert_raises(RangeError) { Citri::Engine::MuseGlimmer15::RX7900XTX::Weights.ggml_fp32_to_fp16_row(packed, 'abc', 2) }
   end
 
+  # Loading splits a tensor into pieces: each layout must come out as if it
+  # had been converted at once.
+  def test_weights_load_in_pieces
+    weights = Citri::Engine::MuseGlimmer15::RX7900XTX::Weights
+    types = Citri::Engine::MuseGlimmer15::RX7900XTX::GGUF::TYPES
+    tensor = Struct.new(:name, :type, :dims, :offset)
+    random = Random.new(1)
+    cols, rows = 2048, 1056
+    block = random.bytes(16*144).tap { |b| 16.times { |k| b[k*144+4, 12] = [*[0x55]*4, *[0xaa]*4, *[0xa5]*4].pack('C*') } }
+    [['Q4_K', :strips], ['Q4_K', :compact], ['Q8_0', :compact], ['IQ3_S', :dense], ['BF16', nil], ['BF16', :half], ['F32', :half]].each do |type, layout|
+      index = types.index(type)
+      size = weights.ggml_row_size(index, cols)*rows
+      # BF16: every value but NaNs. F32: all magnitudes around FP16's range.
+      source = case type
+               when 'BF16' then (0...cols*rows).map { |i| (i & 0x7fff) > 0x7f80 ? 0 : i & 0xffff }.pack('S<*')
+               when 'F32' then Array.new(cols*rows) { (random.rand-0.5)*2**random.rand(-28..18) }.pack('e*')
+               else layout == :strips ? block*(size/block.bytesize) : random.bytes(size)
+               end
+      want = "\0"*size
+      case layout
+      when :strips then want = "\0"*(cols/256*132*rows); weights.row_strips(source, want, cols, rows)
+      when :compact then weights.compact_tiles(index, source, want, cols, rows)
+      when :dense then weights.iq_dense(index, source, want, cols, rows)
+      when :half
+        floats = "\0"*(cols*rows*4)
+        weights.dequantize(index, source, floats, cols*rows)
+        weights.ggml_fp32_to_fp16_row(floats, want = "\0"*(cols*rows*2), cols*rows)
+      else want = source
+      end
+      Tempfile.create('weights', binmode: true) do |f|
+        f.write('odd', source)
+        f.flush
+        got = "\0"*want.bytesize
+        t = tensor.new('t', type, [cols, rows], 3)
+        weights.load(f, t, got, layout == :half, tile_words: layout == :half ? nil : layout)
+        assert want.b == got.b, "#{type} as #{layout.inspect}"
+        assert_raises(EOFError) { weights.load(f, tensor.new('t', type, [cols, rows], 4), got, layout == :half, tile_words: layout == :half ? nil : layout) }
+        assert_raises(RangeError) { weights.load(f, t, got.byteslice(1..), layout == :half, tile_words: layout == :half ? nil : layout) }
+        if layout == :strips
+          f.seek(3+size-144+4)
+          f.write("\x42")
+          f.flush
+          assert_raises(weights::RecodeError) { weights.load(f, t, got, false, tile_words: layout) }
+        end
+      end
+    end
+  end
+
   # Strips hold the words of the compact tiles, by row, and the products of
   # each super-block's scale and minimum.
   def test_row_strips_hold_the_compact_tiles_codes

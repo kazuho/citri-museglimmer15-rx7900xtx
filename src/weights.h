@@ -1,7 +1,13 @@
 #pragma once
 #include "ggml.h"
 
-void citri_bf16_planes(const ggml_bf16_t *src, ggml_fp16_t *dest, size_t count);
+// How a tensor's rows are stored on the GPU: as in the file, as FP16, or
+// rearranged by one of the functions at the end.
+enum citri_layout { CITRI_PLAIN, CITRI_HALF, CITRI_COMPACT, CITRI_STRIPS, CITRI_DENSE, CITRI_LAYOUTS };
+// Beside the statuses of those functions (-1: invalid, -2: cannot be recoded).
+enum { CITRI_LOAD_SHORT = -3, CITRI_LOAD_MEMORY = -4 };
+size_t citri_loaded_row_size(enum citri_layout layout, int type, int cols);
+int citri_load_weights(int fd, size_t offset, enum citri_layout layout, int type, int cols, int64_t rows, uint8_t *dst);
 void *citri_map_weights(int fd, size_t bytes);
 void citri_unmap_weights(void *base, size_t bytes);
 int citri_gather_rows(const uint8_t *table, int type, int cols, uint32_t rows,

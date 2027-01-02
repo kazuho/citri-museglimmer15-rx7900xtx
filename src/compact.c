@@ -92,7 +92,6 @@ int citri_compact_tiles(int type,const uint8_t *src,uint32_t *dst,int cols,int r
     if (cols%256 || rows%4) return -1;
     size_t block_bytes=ggml_type_size(type);
     size_t tile_bytes=(1024/ggml_blck_size(type))*block_bytes;
-    #pragma omp parallel for num_threads(4) if(rows >= 16) schedule(static)
     for (int tile=0;tile<rows*(cols/256)/4;tile++) {
         const uint8_t *in=src+tile*tile_bytes;
         uint32_t packed[272];
@@ -144,7 +143,6 @@ int citri_row_strips(const uint8_t *src,uint32_t *dst,int cols,int rows) {
     int groups=cols/256;
     size_t row_bytes=(size_t)groups*144, strip_words=(size_t)groups*528;
     int mixed=0;
-    #pragma omp parallel for num_threads(4) schedule(static) reduction(|:mixed)
     for (int strip=0;strip<rows/16;strip++) {
         const uint8_t *in=src+strip*16*row_bytes;
         uint32_t *codes=dst+strip*strip_words, *factors=codes+(size_t)groups*512;
@@ -217,7 +215,6 @@ int citri_iq_dense(int type,const uint8_t *src,uint32_t *dst,int cols,int rows) 
     if (cols%256 || rows%32) return -1;
     int groups=cols/256;
     size_t size=ggml_type_size(type), group_words=(size_t)half*16;
-    #pragma omp parallel for num_threads(4) schedule(static)
     for (int strip=0;strip<rows/32;strip++)
         for (int r=0;r<32;r++) for (int g=0;g<groups;g++) {
             const uint8_t *b=src+(((size_t)strip*32+r)*groups+g)*size;

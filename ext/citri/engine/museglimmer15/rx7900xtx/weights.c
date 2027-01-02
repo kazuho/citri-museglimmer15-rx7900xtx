@@ -44,12 +44,14 @@ static VALUE fp16_row(VALUE self, VALUE src, VALUE dest, VALUE count) {
     return Qnil;
 }
 
-static VALUE bf16_planes(VALUE self, VALUE src, VALUE dest, VALUE count) {
-    unsigned n = NUM2UINT(count);
-    if (n % 1024) rb_raise(rb_eArgError, "incomplete BF16 tile");
-    citri_bf16_planes(citri_buffer_input(src, sizeof(ggml_bf16_t) * n),
-                   citri_buffer_output(dest, sizeof(ggml_fp16_t) * n), n);
-    return Qnil;
+static VALUE load(VALUE self, VALUE fd, VALUE offset, VALUE layout, VALUE format, VALUE cols, VALUE rows, VALUE dest) {
+    enum ggml_type type = weight_type(format);
+    int l = NUM2INT(layout), c = NUM2INT(cols);
+    int64_t r = NUM2LL(rows);
+    if (l < 0 || l >= CITRI_LAYOUTS || r < 0) rb_raise(rb_eArgError, "invalid layout or dimensions");
+    row_bytes(type, c);
+    uint8_t *out = citri_buffer_output(dest, product(citri_loaded_row_size(l, type, c), r));
+    return INT2NUM(citri_load_weights(NUM2INT(fd), NUM2SIZET(offset), l, type, c, r, out));
 }
 
 static VALUE compact(VALUE self, VALUE format, VALUE input, VALUE output, VALUE cols, VALUE rows) {
@@ -122,7 +124,7 @@ void citri_init_weights(VALUE citri) {
     rb_define_singleton_method(mod, "ggml_row_size", row_size, 2);
     rb_define_singleton_method(mod, "dequantize", dequantize, 4);
     rb_define_singleton_method(mod, "ggml_fp32_to_fp16_row", fp16_row, 3);
-    rb_define_singleton_method(mod, "bf16_planes", bf16_planes, 3);
+    rb_define_singleton_method(mod, "load_rows", load, 7);
     rb_define_singleton_method(mod, "compact_tiles", compact, 5);
     rb_define_singleton_method(mod, "row_strips", strips, 4);
     rb_define_singleton_method(mod, "iq_dense", iq_dense, 5);

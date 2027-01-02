@@ -20,48 +20,18 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # super-block, sixteen rows side by side; see citri_row_strips).
     def self.strip_row_size(t) = t.dims.first / 256 * 132
 
-    def self.read_exact(io, size, buffer = nil)
-      data = io.read(size, buffer)
-      raise EOFError unless data && data.bytesize == size
-      data
-    end
+    # enum citri_layout (src/weights.h)
+    LAYOUTS = %i[plain half compact strips dense].each_with_index.to_h.freeze
 
     def self.load(io, tensor, dest, expand, tile_words: nil)
-      io.seek(tensor.offset)
-      cols = tensor.dims.first
+      layout = tile_words || (expand ? :half : :plain)
       rows = tensor.dims.drop(1).reduce(1, :*)
-      stride = row_size(tensor)
-      # Amortize parallel tile packing across a few MiB of input per read.
-      weights_per_chunk = tile_words ? 4 * 1024**2 : 524288
-      chunk = [1, weights_per_chunk / cols].max
-      align = { strips: 16, dense: 32 }.fetch(tile_words, 4)
-      chunk = [align, chunk / align * align].max if tile_words
-      if expand && tile_words != :half_planes
-        convert = decoder(tensor)
-        floats = "\0" * (chunk * cols * 4)
-      end
-      buffer = String.new(encoding: Encoding::BINARY)
-      (0...rows).step(chunk) do |start|
-        count = [chunk, rows - start].min
-        data = read_exact(io, count * stride, buffer)
-        if tile_words == :half_planes
-          bf16_planes(data, dest + start*stride, count*cols)
-        elsif tile_words == :compact
-          status = compact_tiles(GGUF::TYPES.index(tensor.type), data, dest + start*stride, cols, count)
-          raise "invalid compact tile for #{tensor.name}" unless status.zero?
-        elsif tile_words == :strips
-          status = row_strips(data, dest + start*strip_row_size(tensor), cols, count)
-          raise RecodeError.new(io.path, tensor, 'its scales differ within 256 weights') if status == -2
-          raise "invalid row strips for #{tensor.name}" unless status.zero?
-        elsif tile_words == :dense
-          status = iq_dense(GGUF::TYPES.index(tensor.type), data, dest + start*row_size(tensor), cols, count)
-          raise "invalid dense strips for #{tensor.name}" unless status.zero?
-        elsif expand
-          convert.call(data, floats, count * cols)
-          ggml_fp32_to_fp16_row(floats, dest + start * cols * 2, count * cols)
-        else
-          dest[start * stride, data.bytesize] = data
-        end
+      case load_rows(io.fileno, tensor.offset, LAYOUTS.fetch(layout), GGUF::TYPES.index(tensor.type), tensor.dims.first, rows, dest)
+      when 0 then nil
+      when -2 then raise RecodeError.new(io.path, tensor, 'its scales differ within 256 weights')
+      when -3 then raise EOFError, "cannot read #{tensor.name} of #{io.path}"
+      when -4 then raise NoMemoryError, "no memory to load #{tensor.name}"
+      else raise "#{tensor.name} cannot be stored as #{layout}"
       end
     end
 
